@@ -1,6 +1,12 @@
 # 领星广告创建助手开发交接
 
-核验日期：2026-11-13。源码仓库：`wrangler1024/crossborder-userscripts`。
+核验日期：2026-12-02。源码仓库：`wrangler1024/crossborder-userscripts`。
+
+## 0.9.9 ASIN 无 SP 广告资格报错提示优化（2026-12-02）
+
+- 针对运营反馈的建议价接口报错 `The ASINs are not owned by the advertiser or no ASINs provided.`（常见于商品触发广告政策暂停如 `AD_POLICING_SUSPENDED`、类目禁投或店铺不匹配），`src/client.mjs` 新增 `businessError()` 识别并输出中文核查指引（保留原英文提示），同时标记 `retryable: false`、`kind: 'asin_ineligible'`，不再进入自动重试队列。
+- `src/ui.mjs` 对不可重试错误（`retryable === false`）区分提示：手动刷新失败横幅提示“请先按提示核查原因，无需反复刷新。”（不再误导“请稍后重试”），并在渠道卡片内联展示“此错误不会自动重试，请先按上方原因核查后再刷新。”。
+- 172/172 单元测试与生成油猴包端到端 UI 测试通过，涵盖 ASIN 资格报错识别、跳过自动重试、卡片内联提示、未生成明细抽屉、手动刷新横幅及零广告提交。双渠道构建、Chrome 扩展包与运营试用包校验通过。
 
 ## 已发布 0.9.8 低库存建议价自动重试修复（2026-11-13）
 

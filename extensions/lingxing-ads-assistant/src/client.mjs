@@ -32,6 +32,18 @@ export function retryAfterMilliseconds(value,now=Date.now()){
   if(Number.isFinite(seconds))return seconds>=0?Math.ceil(seconds*1000):null;
   const date=Date.parse(value);return Number.isFinite(date)?Math.max(0,date-now):null;
 }
+const NON_RETRYABLE_BUSINESS_RE=/登录.{0,8}(过期|失效)|token.{0,12}(expired|invalid)|无权限|access denied|unauthoriz/i;
+const ASIN_INELIGIBLE_RE=/asins?\s+(?:are|is)\s+not\s+owned\s+by\s+the\s+advertiser/i;
+export function businessError(operation,result){
+  const message=String(result?.msg||result?.message||result?.code||'返回异常').slice(0,150);
+  if(operation==='bids'&&ASIN_INELIGIBLE_RE.test(message)){
+    return Object.assign(
+      new Error(`该ASIN当前无SP广告投放资格（可能触发广告政策暂停/类目禁投，或与店铺不匹配），请先在亚马逊广告后台核查商品广告状态，反复刷新无效（原提示：${message}）`),
+      {retryable:false,kind:'asin_ineligible'}
+    );
+  }
+  return Object.assign(new Error(`领星读取失败：${message}`),{retryable:!NON_RETRYABLE_BUSINESS_RE.test(message)});
+}
 export function isRateLimited(status,result){
   if(status===429)return true;
   const entries=[result,...(Array.isArray(result?.reasons)?result.reasons:[])];
@@ -66,10 +78,7 @@ export function createClient(session,{fetcher=fetch,timeoutMs=25000,onRequest=()
         cooldowns.set(cooldownKey(body.profile_id),until);throw rateError(until);
       }
       if(!response.ok)throw Object.assign(new Error(`读取失败（HTTP ${response.status}），请稍后重试`),{retryable:response.status>=500||response.status===408||response.status===425});
-      if(result?.success!==true||result?.code!==1){
-        const message=String(result?.msg||result?.message||result?.code||'返回异常').slice(0,150);
-        throw Object.assign(new Error(`领星读取失败：${message}`),{retryable:!/登录.{0,8}(过期|失效)|token.{0,12}(expired|invalid)|无权限|access denied|unauthoriz/i.test(message)});
-      }
+      if(result?.success!==true||result?.code!==1)throw businessError(operation,result);
       if(Array.isArray(result.reasons)&&result.reasons.length)throw new Error('领星建议查询包含失败项，不能使用备用价掩盖失败');
       return result;
     } catch(error) {if(error.name==='AbortError'&&!signal?.aborted)throw new Error('读取超时，请重试；本次不使用备用价');throw error}

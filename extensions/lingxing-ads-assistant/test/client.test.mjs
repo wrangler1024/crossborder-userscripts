@@ -31,3 +31,20 @@ test('原生商品推荐请求取得扩展报价，精准报价不能替代扩�
   assert.equal(result.targets[0].lower,.18);
   assert.equal(result.targets[1].status,'none');
 });
+test('建议价返回ASIN无广告主资格时，提示核查广告状态并标记不可自动重试',async()=>{
+  const raw='The ASINs are not owned by the advertiser or no ASINs provided.';
+  const c=createClient(session,{fetcher:async()=>({ok:true,status:200,json:async()=>({success:false,code:0,msg:raw})})});
+  await assert.rejects(()=>c.targetSuggestions({profile_id:'123'},'B000000001','auto',['CLOSE_MATCH']),e=>{
+    assert.equal(e.retryable,false);
+    assert.equal(e.kind,'asin_ineligible');
+    assert.match(e.message,/无SP广告投放资格/);
+    assert.match(e.message,/亚马逊广告后台核查/);
+    assert.match(e.message,/反复刷新无效/);
+    assert.ok(e.message.includes(raw));
+    return true;
+  });
+  const s=await c.suggestions({profile_id:'123'},{asin:'B000000001',keywords:['word'],targets:[]});
+  assert.equal(s.errorDetails.auto.retryable,false);
+  assert.equal(s.errorDetails.keywords.retryable,false);
+  assert.match(s.errors.keywords,/无SP广告投放资格/);
+});
