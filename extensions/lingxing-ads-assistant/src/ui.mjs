@@ -198,7 +198,7 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     }catch(error){
       if(signal.aborted||generation!==state.generation)return;
       failPreviewQuotes(r,key,values,error);
-      state.notice=`建议价获取失败：${error.message.replace(/[。；;]+$/,'')}。本组暂不纳入活动清单，请稍后重试。`;
+      state.notice=`建议价获取失败：${error.message.replace(/[。；;]+$/,'')}。${error.retryable===false?'本组暂不纳入活动清单，请先按提示核查原因，无需反复刷新。':'本组暂不纳入活动清单，请稍后重试。'}`;
     }finally{if(generation===state.generation){r.refreshNotBefore??={};r.refreshNotBefore[key]=Date.now()+3000;state.running=false;state.refresh=null;if(automaticJob)retryQueue.finish(automaticJob,state.records);renderQuoteUpdate(r,key);void persistPreview();}}
   }
   function addKeyword(r){
@@ -273,7 +273,8 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
       }
       for(const control of section.querySelectorAll('.remove-keyword,.add-keyword,[data-auto-type],#keyword-input'))control.disabled=state.running||state.creating||state.localLoading||control.dataset.staticDisabled==='true'||(control.classList.contains('add-keyword')&&wait.seconds>0);
       const hint=section.querySelector('.refresh-wait');
-      const message=busy?`${state.refresh?.automatic?`自动重试第${state.refresh.attempt}/${retryQueue.maxAttempts}次，`:'正在'}查询本组全部${previewValues(r,key).length}个目标…`:wait.limited?`接口限流保护：等待${wait.seconds}秒后${state.autoRetryEnabled?'按队列自动重试':'手动重试'}。`:retry?.status==='waiting'?`已安排自动重试第${retry.attempts+1}/${retry.maxAttempts}次，约${Math.max(0,Math.ceil((retry.dueAt-Date.now())/1000))}秒后执行。`:retry?.status==='exhausted'?`已自动重试${retry.attempts}次，仍缺失的建议价请人工核对。`:wait.seconds?`防止重复查询，${wait.seconds}秒后可再次刷新。`:'';
+      const nonRetryable=!!r?.previewValidated&&previewValues(r,key).some(value=>{const q=previewQuote(r,key,value);return q?.status==='error'&&q.retryable===false;});
+      const message=busy?`${state.refresh?.automatic?`自动重试第${state.refresh.attempt}/${retryQueue.maxAttempts}次，`:'正在'}查询本组全部${previewValues(r,key).length}个目标…`:wait.limited?`接口限流保护：等待${wait.seconds}秒后${state.autoRetryEnabled?'按队列自动重试':'手动重试'}。`:retry?.status==='waiting'?`已安排自动重试第${retry.attempts+1}/${retry.maxAttempts}次，约${Math.max(0,Math.ceil((retry.dueAt-Date.now())/1000))}秒后执行。`:retry?.status==='exhausted'?`已自动重试${retry.attempts}次，仍缺失的建议价请人工核对。`:wait.seconds?`防止重复查询，${wait.seconds}秒后可再次刷新。`:nonRetryable?'此错误不会自动重试，请先按上方原因核查后再刷新。':'';
       if(hint){hint.hidden=!message;if(hint.textContent!==message)hint.textContent=message;}
     }
   }

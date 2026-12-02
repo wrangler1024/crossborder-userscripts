@@ -1,11 +1,11 @@
 # 油猴与Chrome双渠道发布
 
-双渠道版本：0.9.8，2026-11-13。运营使用固定油猴安装链接，本地开发继续在 Ego 扩展管理加载原生开发目录。两渠道每次发布使用相同版本、业务源码、空白模板和固定 SheetJS。
+双渠道版本：0.9.9，2026-12-02。运营使用固定油猴安装链接，本地开发继续在 Ego 扩展管理加载原生开发目录。两渠道每次发布使用相同版本、业务源码、空白模板和固定 SheetJS。
 
 ## 安装与更新
 
 - [油猴一键安装](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js)：先安装 Tampermonkey，允许用户脚本，然后确认安装。
-- [Chrome安装包](https://github.com/wrangler1024/crossborder-userscripts/releases/tag/lingxing-ads-assistant-v0.9.8)：解压并加载。开发目录为本模块 `dist/extension`。
+- [Chrome安装包](https://github.com/wrangler1024/crossborder-userscripts/releases/tag/lingxing-ads-assistant-v0.9.9)：解压并加载。开发目录为本模块 `dist/extension`。
 - [版本元信息](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.meta.js)：仅用于自动检查版本。
 
 油猴的 name、namespace、安装地址和更新地址保持稳定，发版递增 version。更新检查频率由 Tampermonkey 设置决定；也可点油猴菜单“检查广告助手更新”。更新不会自动运行校验或创建。依据：[Tampermonkey官方更新说明](https://www.tampermonkey.net/documentation.php?locale=en&q=update_url)。

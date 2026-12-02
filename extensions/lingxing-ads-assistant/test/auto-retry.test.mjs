@@ -101,8 +101,8 @@ test('HTTP429恢复期间不重复发网，也不把等待算作已尝试次数'
   clock=70000;job=q.next([r],cooldown);assert.ok(q.begin(job,cooldown));
   applyPreviewQuotes(r,'keywords',['word'],await client.targetSuggestions(profile,r.asin,'keywords',['word']));q.finish(job,[r]);assert.equal(calls,2);
 });
-test('HTTP401/403与登录失效传递不可重试信息，普通上游错误仍可重试',async()=>{
-  for(const [response,expected] of [[{ok:false,status:401},false],[{ok:false,status:403},false],[{ok:true,status:200,json:async()=>({success:false,code:8000,msg:'登录失效'})},false],[{ok:true,status:200,json:async()=>({success:false,code:0,msg:'亚马逊接口未完成此操作'})},true]]){
+test('HTTP401/403、登录失效与ASIN无广告资格传递不可重试信息，普通上游错误仍可重试',async()=>{
+  for(const [response,expected] of [[{ok:false,status:401},false],[{ok:false,status:403},false],[{ok:true,status:200,json:async()=>({success:false,code:8000,msg:'登录失效'})},false],[{ok:true,status:200,json:async()=>({success:false,code:0,msg:'The ASINs are not owned by the advertiser or no ASINs provided.'})},false],[{ok:true,status:200,json:async()=>({success:false,code:0,msg:'亚马逊接口未完成此操作'})},true]]){
     const client=createClient({epoch:0,headers:()=>({})},{fetcher:async()=>response});const r=record();
     const suggestions=await client.suggestions(profile,r);initializePreview(r,profile,r.product,suggestions,'batch');
     assert.equal(!!retryNeed(r,'keywords'),expected);

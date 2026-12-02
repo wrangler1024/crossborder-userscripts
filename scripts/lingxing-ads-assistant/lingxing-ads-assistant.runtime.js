@@ -1,4 +1,4 @@
-// Generated shared runtime 0.9.8. Do not edit by hand.
+// Generated shared runtime 0.9.9. Do not edit by hand.
 function startLingxingAdsAssistant(){'use strict';
 const window=typeof unsafeWindow==='undefined'?globalThis.window:unsafeWindow;
 // The legacy page only offers navigation. No ERP session or business storage is used.
@@ -139,7 +139,7 @@ const DETAIL_TEMPLATE_FILENAME='广告创建详细参数模板.xlsx';
 function detailDefaultRow(){return [...DETAIL_INPUT_HEADERS.map(()=>''),...DETAIL_PARAMETERS.map(p=>p.value)];}
 
 const MODEL_VERSION = 'sop-20261110-preview-v4';
-const APP_VERSION = '0.9.8';
+const APP_VERSION = '0.9.9';
 const MIN_ACTIVE_STOCK=10;
 const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
 function assertCreationStock(stock,state){
@@ -365,6 +365,18 @@ function retryAfterMilliseconds(value,now=Date.now()){
   if(Number.isFinite(seconds))return seconds>=0?Math.ceil(seconds*1000):null;
   const date=Date.parse(value);return Number.isFinite(date)?Math.max(0,date-now):null;
 }
+const NON_RETRYABLE_BUSINESS_RE=/登录.{0,8}(过期|失效)|token.{0,12}(expired|invalid)|无权限|access denied|unauthoriz/i;
+const ASIN_INELIGIBLE_RE=/asins?\s+(?:are|is)\s+not\s+owned\s+by\s+the\s+advertiser/i;
+function businessError(operation,result){
+  const message=String(result?.msg||result?.message||result?.code||'返回异常').slice(0,150);
+  if(operation==='bids'&&ASIN_INELIGIBLE_RE.test(message)){
+    return Object.assign(
+      new Error(`该ASIN当前无SP广告投放资格（可能触发广告政策暂停/类目禁投，或与店铺不匹配），请先在亚马逊广告后台核查商品广告状态，反复刷新无效（原提示：${message}）`),
+      {retryable:false,kind:'asin_ineligible'}
+    );
+  }
+  return Object.assign(new Error(`领星读取失败：${message}`),{retryable:!NON_RETRYABLE_BUSINESS_RE.test(message)});
+}
 function isRateLimited(status,result){
   if(status===429)return true;
   const entries=[result,...(Array.isArray(result?.reasons)?result.reasons:[])];
@@ -399,10 +411,7 @@ function createClient(session,{fetcher=fetch,timeoutMs=25000,onRequest=()=>{},no
         cooldowns.set(cooldownKey(body.profile_id),until);throw rateError(until);
       }
       if(!response.ok)throw Object.assign(new Error(`读取失败（HTTP ${response.status}），请稍后重试`),{retryable:response.status>=500||response.status===408||response.status===425});
-      if(result?.success!==true||result?.code!==1){
-        const message=String(result?.msg||result?.message||result?.code||'返回异常').slice(0,150);
-        throw Object.assign(new Error(`领星读取失败：${message}`),{retryable:!/登录.{0,8}(过期|失效)|token.{0,12}(expired|invalid)|无权限|access denied|unauthoriz/i.test(message)});
-      }
+      if(result?.success!==true||result?.code!==1)throw businessError(operation,result);
       if(Array.isArray(result.reasons)&&result.reasons.length)throw new Error('领星建议查询包含失败项，不能使用备用价掩盖失败');
       return result;
     } catch(error) {if(error.name==='AbortError'&&!signal?.aborted)throw new Error('读取超时，请重试；本次不使用备用价');throw error}
@@ -1474,7 +1483,7 @@ function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     }catch(error){
       if(signal.aborted||generation!==state.generation)return;
       failPreviewQuotes(r,key,values,error);
-      state.notice=`建议价获取失败：${error.message.replace(/[。；;]+$/,'')}。本组暂不纳入活动清单，请稍后重试。`;
+      state.notice=`建议价获取失败：${error.message.replace(/[。；;]+$/,'')}。${error.retryable===false?'本组暂不纳入活动清单，请先按提示核查原因，无需反复刷新。':'本组暂不纳入活动清单，请稍后重试。'}`;
     }finally{if(generation===state.generation){r.refreshNotBefore??={};r.refreshNotBefore[key]=Date.now()+3000;state.running=false;state.refresh=null;if(automaticJob)retryQueue.finish(automaticJob,state.records);renderQuoteUpdate(r,key);void persistPreview();}}
   }
   function addKeyword(r){
@@ -1549,7 +1558,8 @@ function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
       }
       for(const control of section.querySelectorAll('.remove-keyword,.add-keyword,[data-auto-type],#keyword-input'))control.disabled=state.running||state.creating||state.localLoading||control.dataset.staticDisabled==='true'||(control.classList.contains('add-keyword')&&wait.seconds>0);
       const hint=section.querySelector('.refresh-wait');
-      const message=busy?`${state.refresh?.automatic?`自动重试第${state.refresh.attempt}/${retryQueue.maxAttempts}次，`:'正在'}查询本组全部${previewValues(r,key).length}个目标…`:wait.limited?`接口限流保护：等待${wait.seconds}秒后${state.autoRetryEnabled?'按队列自动重试':'手动重试'}。`:retry?.status==='waiting'?`已安排自动重试第${retry.attempts+1}/${retry.maxAttempts}次，约${Math.max(0,Math.ceil((retry.dueAt-Date.now())/1000))}秒后执行。`:retry?.status==='exhausted'?`已自动重试${retry.attempts}次，仍缺失的建议价请人工核对。`:wait.seconds?`防止重复查询，${wait.seconds}秒后可再次刷新。`:'';
+      const nonRetryable=!!r?.previewValidated&&previewValues(r,key).some(value=>{const q=previewQuote(r,key,value);return q?.status==='error'&&q.retryable===false;});
+      const message=busy?`${state.refresh?.automatic?`自动重试第${state.refresh.attempt}/${retryQueue.maxAttempts}次，`:'正在'}查询本组全部${previewValues(r,key).length}个目标…`:wait.limited?`接口限流保护：等待${wait.seconds}秒后${state.autoRetryEnabled?'按队列自动重试':'手动重试'}。`:retry?.status==='waiting'?`已安排自动重试第${retry.attempts+1}/${retry.maxAttempts}次，约${Math.max(0,Math.ceil((retry.dueAt-Date.now())/1000))}秒后执行。`:retry?.status==='exhausted'?`已自动重试${retry.attempts}次，仍缺失的建议价请人工核对。`:wait.seconds?`防止重复查询，${wait.seconds}秒后可再次刷新。`:nonRetryable?'此错误不会自动重试，请先按上方原因核查后再刷新。':'';
       if(hint){hint.hidden=!message;if(hint.textContent!==message)hint.textContent=message;}
     }
   }

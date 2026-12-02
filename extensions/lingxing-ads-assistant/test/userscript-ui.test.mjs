@@ -150,3 +150,42 @@ test('混合库存批次默认全部暂停，取消低库存选择后才可启�
     assert.equal(w.__adapterTest.submissions.length,2);assert.ok(w.__adapterTest.submissions.every(p=>p.groups[0].campaigns[0].state==='paused'));
   }finally{dom.window.close();}
 });
+test('生成油猴包遇到ASIN无SP广告资格报错时给出核查指引、不自动重试且手动刷新不误导继续重试',async()=>{
+  const dom=new JSDOM('<!doctype html><body></body>',{url:'https://ads.lingxing.com/amazon/adapter-test',runScripts:'outside-only',pretendToBeVisual:true});
+  try{
+    const w=dom.window;let clock=100000,bidCalls=0;const ticks=[];
+    Object.defineProperty(w,'crypto',{value:webcrypto});Object.assign(w,{unsafeWindow:w,TextEncoder,indexedDB:new IDBFactory(),structuredClone,GM_registerMenuCommand:()=>{}});
+    Object.defineProperty(w.navigator,'locks',{value:{request:(_n,_o,fn)=>fn()}});
+    w.Date.now=()=>clock;w.setInterval=fn=>ticks.push(fn);w.clearInterval=()=>{};
+    installMockERP(w,{stock:20});const fetch=w.fetch;
+    w.fetch=async(url,options={})=>{
+      if(new w.URL(String(url)).pathname.endsWith('/core/api/handle')){
+        bidCalls++;
+        return {ok:true,status:200,json:async()=>({success:false,code:0,msg:'The ASINs are not owned by the advertiser or no ASINs provided.'})};
+      }
+      return fetch(url,options);
+    };
+    for(const kind of ['runtime','user'])w.eval(await fs.readFile(new URL(`../../../scripts/lingxing-ads-assistant/lingxing-ads-assistant.${kind}.js`,import.meta.url),'utf8'));
+    await waitFor(()=>w.document.getElementById('lingxing-ad-preview-assistant'));w.__adapterTest.session();
+    const s=w.document.getElementById('lingxing-ad-preview-assistant').shadowRoot;
+    await waitFor(()=>!s.querySelector('#backup-import').disabled);s.querySelector('.dock-handle').click();
+    const book=XLSX.utils.book_new();XLSX.utils.book_append_sheet(book,XLSX.utils.aoa_to_sheet([['店铺','MSKU','ASIN','KEYWORDS','TARGET_ASIN'],['测试-CA','SKU-ADAPTER-TEST','B000000001','word','B000000002\nB000000003\nB000000004']]),'广告导入');
+    const bytes=XLSX.write(book,{type:'buffer',bookType:'xlsx'});
+    Object.defineProperty(s.querySelector('#file'),'files',{value:[{name:'ineligible.xlsx',size:bytes.length,arrayBuffer:async()=>bytes}]});s.querySelector('#file').dispatchEvent(new w.Event('change'));
+    await waitFor(()=>!s.querySelector('#run').disabled);s.querySelector('#run').click();
+    await waitFor(()=>!s.querySelector('#run').disabled&&s.querySelector('#summary').textContent.includes('已生成 1/3活动'));
+    assert.equal(bidCalls,2);assert.equal(s.querySelector('#auto-retry').checked,true);
+    clock+=120000;for(const tick of ticks)tick();assert.equal(bidCalls,2);
+    const autoSection=s.querySelector('.campaign[data-channel=auto]');
+    assert.match(autoSection.textContent,/无SP广告投放资格/);
+    assert.match(autoSection.querySelector('.refresh-wait').textContent,/此错误不会自动重试/);
+    s.querySelector('#validation-open').click();
+    assert.match(s.querySelector('.validation-table').textContent,/亚马逊广告后台核查/);
+    s.querySelector('.validation-close').click();
+    autoSection.querySelector('.refresh-quote').click();
+    await waitFor(()=>s.querySelector('#notice-message').textContent.includes('无需反复刷新'));
+    assert.equal(bidCalls,3);
+    assert.equal(s.querySelector('#notice-message').textContent.includes('请稍后重试'),false);
+    assert.equal(w.__adapterTest.submissions.length,0);
+  }finally{dom.window.close();}
+});
