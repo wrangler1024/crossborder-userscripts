@@ -28,7 +28,8 @@ test('首轮详细参数缺省与留空都采用四站既定预算和竞价规�
     const r=parseRows([DETAIL_HEADERS,data])[0];assert.deepEqual(r.issues,[]);
     const plan=buildPlan(r,{alias:r.site,profile_id:'123',country},{msku:r.msku,asin:r.asin,stock:10},quotes(r),'2026-11-10-18:00:00');
     assert.equal(plan.campaigns.length,3);assert.ok(plan.campaigns.every(c=>c.budget===config.budget));
-    assert.equal(plan.campaigns[0].groups[0].targets[0].bid,.72);
+    assert.equal(plan.campaigns[0].groups[0].targets[0].bid,Math.min(.72,config.maxBid));
+    assert.equal(plan.campaigns[0].groups[0].targets[0].uncappedBid,.72);
     assert.equal(plan.campaigns[1].groups[0].targets[0].bid,config.budget/10);
     assert.equal(plan.effectiveParameters.state,'仅预览');
   }

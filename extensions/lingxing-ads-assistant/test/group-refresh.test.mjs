@@ -57,7 +57,8 @@ test('任一ASIN刷新取全组并仅请求一次，已有报价也同步更新'
   const client=createClient(session(),{fetcher:async()=>{calls++;return success([{asin:values[0],suggests:[{code:'SUCCESS',expression:[{type:'asinExpandedFrom',value:values[0]}],suggestedBid:{rangeStart:.83}}]},{asin:values[1],suggests:[{code:'SUCCESS',expression:[{type:'asinExpandedFrom',value:values[1]}],suggestedBid:{rangeStart:.2}}]}]);}});
   applyPreviewQuotes(r,'targets',values,await client.targetSuggestions(profile,asin,'targets',values),'2026-11-10T09:00:00Z');
   const targets=r.plan.campaigns[2].groups[0].targets;
-  assert.equal(calls,1);assert.deepEqual(targets.map(t=>t.bid),[.74,.18,.4]);
+  assert.equal(calls,1);assert.deepEqual(targets.map(t=>t.bid),[.65,.18,.4]);
+  assert.equal(targets[0].uncappedBid,.74);assert.equal(targets[0].capped,true);
   assert.ok(targets.every(t=>t.quotedAt==='2026-11-10T09:00:00Z'));
 });
 test('关键词刷新包含已有报价的当前词表，自动只刷新勾选项',()=>{

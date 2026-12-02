@@ -12,6 +12,47 @@ const validCreationText=value=>typeof value==='string'&&value===clean(value)&&!/
 // Creation accepts "1"/"2"; the native structure readback returns numeric 1/2.
 const sameTargetingType=(actual,expected)=>['1','2'].includes(String(actual))&&String(actual)===String(expected);
 export function executionKey(item){return JSON.stringify([String(item.profileId),item.campaign.name]);}
+export function incompleteChannelGroups(candidates,selectedKeys,checks,entries=[]){
+  const byProduct=new Map();
+  const channelLabels={AUTO:'自动广告',BROAD:'广泛关键词',EXPANDED_ASIN:'扩展ASIN'};
+  for(const item of candidates||[]){
+    const key=executionKey(item);
+    const check=checks?.find(c=>c.key===key);
+    const entry=entries?.find(e=>e.key===key);
+    if(!check?.ok||(entry&&!['not_sent','checking'].includes(entry.status)))continue;
+    const pid=`${item.profileId}:${item.msku}`;
+    if(!byProduct.has(pid))byProduct.set(pid,{profileId:item.profileId,shop:item.shop,msku:item.msku,items:[]});
+    byProduct.get(pid).items.push({key,type:item.campaign.type,label:channelLabels[item.campaign.type]||item.campaign.type});
+  }
+  const alerts=[];
+  for(const group of byProduct.values()){
+    if(group.items.length<2)continue;
+    const chosen=group.items.filter(x=>selectedKeys.has(x.key));
+    if(chosen.length>0&&chosen.length<group.items.length){
+      const missing=group.items.filter(x=>!selectedKeys.has(x.key));
+      alerts.push({
+        profileId:group.profileId,
+        shop:group.shop,
+        msku:group.msku,
+        selectedCount:chosen.length,
+        totalCount:group.items.length,
+        missingKeys:missing.map(x=>x.key),
+        missingLabels:missing.map(x=>x.label)
+      });
+    }
+  }
+  return alerts;
+}
+export function completedProductGroups(entries=[]){
+  const byProduct=new Map();
+  for(const entry of entries||[]){
+    if(entry?.status!=='complete'||!entry.item)continue;
+    const item=entry.item,pid=`${item.profileId}:${item.msku}`;
+    if(!byProduct.has(pid))byProduct.set(pid,{profileId:item.profileId,shop:item.shop,msku:item.msku,campaigns:[]});
+    byProduct.get(pid).campaigns.push({name:item.campaign.name,type:item.campaign.type,campaignId:entry.campaignId||null,state:entry.payload?.groups?.[0]?.campaigns?.[0]?.state||'paused'});
+  }
+  return [...byProduct.values()];
+}
 export function creationCandidates(records){
   return finalPreviewPlans(records).flatMap(p=>p.campaigns.map(c=>({model:MODEL_VERSION,profileId:p.profileId,shop:p.shop,country:p.country,currency:p.currency,msku:p.product.msku,asin:p.product.asin,parent:p.product.parent||'',stock:p.product.stock,campaign:executionClone(c)})));
 }

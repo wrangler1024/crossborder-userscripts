@@ -45,7 +45,7 @@ test('自动勾选不串用四类报价；未勾选目标从JSON和CSV移除',()
   assert.deepEqual(targets(r,'AUTO').map(t=>[t.type,t.bid]),[['CLOSE_MATCH',.09],['SUBSTITUTES',.27]]);
   assert.ok(!previewCsv(finalPreviewPlans([r])).includes('LOOSE_MATCH'));
   assert.ok(!JSON.stringify(previewDocument([r])).includes('COMPLEMENTS'));
-  selectPreviewAuto(r,'COMPLEMENTS',true);assert.equal(targets(r,'AUTO')[2].bid,.36);
+  selectPreviewAuto(r,'COMPLEMENTS',true);assert.equal(targets(r,'AUTO')[2].bid,.3);
 });
 test('全部取消自动且无手动目标时没有空活动，重新勾选可恢复',()=>{
   const r=row('','');for(const type of AUTO_TYPES)selectPreviewAuto(r,type,false);
@@ -68,7 +68,7 @@ test('缺失报价刷新只替换指定目标，更新时间且保持其他价�
   const r=row();removePreviewKeyword(r,0);selectPreviewAuto(r,'COMPLEMENTS',false);
   const before=JSON.stringify(r.plan.campaigns.filter(c=>c.type!=='EXPANDED_ASIN'));
   applyPreviewQuotes(r,'targets',['B000000002'],[{status:'available',lower:.83}],'2026-11-10T08:10:00Z');
-  assert.equal(targets(r,'EXPANDED_ASIN')[0].bid,.74);assert.equal(targets(r,'EXPANDED_ASIN')[1].bid,.4);
+  assert.equal(targets(r,'EXPANDED_ASIN')[0].bid,.65);assert.equal(targets(r,'EXPANDED_ASIN')[0].uncappedBid,.74);assert.equal(targets(r,'EXPANDED_ASIN')[1].bid,.4);
   assert.equal(JSON.stringify(r.plan.campaigns.filter(c=>c.type!=='EXPANDED_ASIN')),before);
   assert.ok(previewCsv(finalPreviewPlans([r])).includes('2026-11-10T08:10:00Z'));
 });

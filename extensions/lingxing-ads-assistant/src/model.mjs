@@ -1,6 +1,6 @@
 import {DETAIL_PARAMETERS} from './template-spec.mjs';
 export const MODEL_VERSION = 'sop-20261110-preview-v4';
-export const APP_VERSION = '0.9.9';
+export const APP_VERSION = '0.10.0';
 export const MIN_ACTIVE_STOCK=10;
 export const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
 export function assertCreationStock(stock,state){
@@ -8,9 +8,26 @@ export function assertCreationStock(stock,state){
   if(!validSellableStock(stock))throw new Error('未取得有效可售库存');
   if(state==='enabled'&&stock<MIN_ACTIVE_STOCK)throw new Error(`当前可售库存${stock}，不足${MIN_ACTIVE_STOCK}；仅可创建暂停活动，到货后请手动启用`);
 }
-export const SITES = Object.freeze({CA:{currency:'CAD',budget:4},AU:{currency:'AUD',budget:4},AE:{currency:'AED',budget:10},UK:{currency:'GBP',budget:2}});
+export const SITES = Object.freeze({
+  CA:{currency:'CAD',budget:4,maxBid:.65},
+  AU:{currency:'AUD',budget:4,maxBid:.65},
+  AE:{currency:'AED',budget:10,maxBid:1.6},
+  UK:{currency:'GBP',budget:2,maxBid:.35}
+});
 export const AUTO_TYPES = ['CLOSE_MATCH','LOOSE_MATCH','SUBSTITUTES','COMPLEMENTS'];
 export const AUTO_LABELS = ['紧密匹配','宽泛匹配','同类商品','关联商品'];
+export const AUTO_BID_MULTIPLIERS = Object.freeze({CLOSE_MATCH:.9,SUBSTITUTES:.9,LOOSE_MATCH:.75,COMPLEMENTS:.75});
+export const AUTO_FALLBACK_MULTIPLIERS = Object.freeze({CLOSE_MATCH:1,SUBSTITUTES:1,LOOSE_MATCH:.85,COMPLEMENTS:.85});
+export const highBidTargetKey=(channelKey,value)=>`${channelKey}:${channelKey==='keywords'?clean(value).replace(/\s+/g,' ').toLowerCase():clean(value)}`;
+export function isHighBidAllowed(record,channelKey,value){
+  return Array.isArray(record?.highBidConfirmed)&&record.highBidConfirmed.includes(highBidTargetKey(channelKey,value));
+}
+export function bidOptionsFor(siteCountry,channelKey,value,record=null){
+  const config=SITES[siteCountry];
+  const multiplier=channelKey==='auto'?(AUTO_BID_MULTIPLIERS[value]??.9):.9;
+  const fallbackMultiplier=channelKey==='auto'?(AUTO_FALLBACK_MULTIPLIERS[value]??1):1;
+  return {multiplier,fallbackMultiplier,maxBid:config?.maxBid??null,allowHighBid:isHighBidAllowed(record,channelKey,value)};
+}
 export const HEADERS = ['店铺','主推MSKU','主推ASIN','广泛关键词','扩展ASIN'];
 const ALIASES = {site:['店铺','店铺名称','SITE'],msku:['主推MSKU','MSKU'],asin:['主推ASIN','ASIN'],keywords:['广泛关键词','KEYWORDS'],targets:['扩展ASIN','TARGET_ASIN','TARGET_ASINS'],parent:['父产品标识','父ASIN','PARENT_ASIN']};
 export const clean = value => String(value ?? '').trim();
@@ -99,6 +116,14 @@ export function resolveProfile(record, profiles) {
 export function flattenProducts(items, parent='') {
   return items.flatMap(p=>[ {...p,parent_asin:p.parent_asin||p.parentAsin||parent}, ...flattenProducts(Array.isArray(p.variants)?p.variants:[],p.asin||parent) ]);
 }
+export function findSiblingAds(products, profileId, parentAsin, excludeMsku='') {
+  const parent=clean(parentAsin),exclude=clean(excludeMsku);
+  if(!parent) return [];
+  return [...new Set(flattenProducts(products).filter(p=>{
+    const sku=clean(p.sku);
+    return sku&&sku!==exclude&&String(p.profile_id)===String(profileId)&&clean(p.parent_asin)===parent&&(p.is_ad===true||p.is_ad===1||p.is_ad==='1');
+  }).map(p=>clean(p.sku)))].sort();
+}
 export function validateProduct(record, profile, products) {
   const matches=flattenProducts(products).filter(p=>clean(p.sku)===record.msku);
   if(matches.length!==1) throw new Error(matches.length?'同MSKU找到多个商品记录，请核对':'当前账号可见商品中未找到完全匹配的MSKU，请核对店铺、MSKU及ERP Listing数据权限');
@@ -111,18 +136,39 @@ export function validateProduct(record, profile, products) {
   const stock=Number(raw);
   if(Array.isArray(p.variants)&&p.variants.length) throw new Error('选中的是包含变体的分组，请改填具体主推子体');
   if(record.parent&&p.parent_asin&&record.parent!==p.parent_asin) throw new Error('填写的父产品与ERP父子关系不一致');
-  const product={asin:p.asin,msku:p.sku,title:clean(p.title),image:clean(p.img),stock,status:'在售',parent:clean(p.parent_asin),stockSource:'领星广告选品页可售库存（FBA）',eligibility:'未核实',existingAds:typeof p.is_ad==='boolean'?p.is_ad:null};
+  const existingAds=typeof p.is_ad==='boolean'?p.is_ad:(p.is_ad===1||p.is_ad==='1'?true:(p.is_ad===0||p.is_ad==='0'?false:null));
+  const parent=clean(p.parent_asin);
+  const siblingAds=parent?findSiblingAds(products,profile.profile_id,parent,p.sku):[];
+  const hasLocalSkuKey=Object.hasOwn(p,'local_sku')||Object.hasOwn(p,'localSku');
+  const hasCgPriceKey=Object.hasOwn(p,'cg_price')||Object.hasOwn(p,'cgPrice');
+  const localSku=hasLocalSkuKey?clean(p.local_sku??p.localSku??''):null;
+  const rawCg=hasCgPriceKey?(p.cg_price??p.cgPrice):undefined;
+  const cgPrice=(rawCg!==undefined&&rawCg!==null&&String(rawCg).trim()!==''&&Number.isFinite(Number(rawCg)))?Number(rawCg):(hasCgPriceKey?0:null);
+  const product={asin:p.asin,msku:p.sku,title:clean(p.title),image:clean(p.img),stock,status:'在售',parent,stockSource:'领星广告选品页可售库存（FBA）',eligibility:'未核实',existingAds,siblingAds,localSku,cgPrice,costKnown:hasLocalSkuKey||hasCgPriceKey};
   return product;
 }
-export function calculateBid(suggestion, budget) {
+export function calculateBid(suggestion, budget, {multiplier=.9, fallbackMultiplier=1, maxBid=null, allowHighBid=false}={}) {
   if(!suggestion||suggestion.status==='error') throw new Error(suggestion?.message||'建议竞价读取失败');
   if(suggestion.status!=='none'&&suggestion.status!=='available') throw new Error('建议竞价状态不可识别');
   if(suggestion.status==='available'&&(!(suggestion.lower>0)||!Number.isFinite(suggestion.lower))) throw new Error('建议下限无效');
   const fallback=suggestion.status==='none';const lower=fallback?null:suggestion.lower;
-  const raw=fallback?budget/10:Number((lower*0.9).toFixed(8));
-  const bid=fallback?budget/10:Math.floor(lower*90+1e-8)/100;
-  if(!(bid>0)) throw new Error('计算结果低于两位小数精度，请人工核对平台最低竞价');
-  return {lower,raw,bid,fallback,source:suggestion.source||'',note:suggestion.note||'',quotedAt:suggestion.quotedAt||null,rule:fallback?'日预算÷10':'建议下限×90%（向下保留两位）'};
+  const raw=fallback?Number(((budget/10)*fallbackMultiplier).toFixed(8)):Number((lower*multiplier).toFixed(8));
+  const uncappedBid=Math.floor(raw*100+1e-8)/100;
+  if(!(uncappedBid>0)) throw new Error('计算结果低于两位小数精度，请人工核对平台最低竞价');
+  const cap=(typeof maxBid==='number'&&Number.isFinite(maxBid)&&maxBid>0)?Math.floor(maxBid*100+1e-8)/100:null;
+  const exceedsCap=cap!==null&&uncappedBid>cap;
+  const capped=exceedsCap&&!allowHighBid;
+  const highBidAllowed=exceedsCap&&!!allowHighBid;
+  const bid=capped?cap:uncappedBid;
+  const pct=Math.round(multiplier*100),fbPct=Math.round(fallbackMultiplier*100);
+  const rule=capped
+    ?`超出安全上限${cap.toFixed(2)}，已默认封顶（原算${uncappedBid.toFixed(2)}）`
+    :highBidAllowed
+      ?`已勾选放行高价（高于安全上限${cap.toFixed(2)}）`
+      :fallback
+        ?(fbPct<100?`备用价×${fbPct}%（宽泛/关联梯度）`:'日预算÷10')
+        :(pct<90?`建议下限×${pct}%（宽泛/关联梯度）`:'建议下限×90%（向下保留两位）');
+  return {lower,raw,uncappedBid,bid,maxBid:cap,capped,exceedsCap,highBidAllowed,multiplier,fallbackMultiplier,fallback,source:suggestion.source||'',note:suggestion.note||'',quotedAt:suggestion.quotedAt||null,rule};
 }
 export function expressionKey(e) { return `${e.type}:${clean(e.value).toLowerCase()}`; }
 export function parseNewGroupRecommendations(response, requested) {
@@ -168,8 +214,9 @@ export function parseExpandedRecommendations(response, targets) {
 export function buildPlan(record, profile, product, suggestions, batchTime, fetchedAt=new Date().toISOString()) {
   const config=SITES[profile.country];if(!config) throw new Error('不支持的站点');
   if(record.issues?.length) throw new Error(record.issues.join('；'));
-  const makeTarget=(type,value,label,s)=>({type,value,label,state:'enabled',...calculateBid(s,config.budget)});
+  const makeTarget=(channelKey,type,value,label,s)=>({type,value,label,state:'enabled',...calculateBid(s,config.budget,bidOptionsFor(profile.country,channelKey,channelKey==='auto'?type:value,record))});
   const campaigns=[],channels=[];
+  let cappedCount=0,allowedHighCount=0;
   for(const input of channelInputs(record)) {
     const channel={...input};channels.push(channel);
     if(channel.status!=='pending')continue;
@@ -178,16 +225,24 @@ export function buildPlan(record, profile, product, suggestions, batchTime, fetc
       const quotes=suggestions[channel.key];
       if(!Array.isArray(quotes)||quotes.length!==channel.count)throw new Error('建议竞价与目标数量不一致');
       let suffix,group,targets;
-      if(channel.key==='auto'){suffix=group='自动';targets=selectedAutoTypes(record).map((type,i)=>makeTarget(type,'',AUTO_LABELS[AUTO_TYPES.indexOf(type)],quotes[i]));}
-      else if(channel.key==='keywords'){suffix='手动-关键词';group='手动-关键词-BROAD';targets=record.keywords.map((value,i)=>makeTarget('BROAD',value,value,quotes[i]));}
-      else {suffix='手动-商品投放';group='手动-商品投放-ASIN';targets=record.targets.map((value,i)=>makeTarget('asinExpandedFrom',value,value+' · 扩展',quotes[i]));}
+      if(channel.key==='auto'){suffix=group='自动';targets=selectedAutoTypes(record).map((type,i)=>makeTarget('auto',type,'',AUTO_LABELS[AUTO_TYPES.indexOf(type)],quotes[i]));}
+      else if(channel.key==='keywords'){suffix='手动-关键词';group='手动-关键词-BROAD';targets=record.keywords.map((value,i)=>makeTarget('keywords','BROAD',value,value,quotes[i]));}
+      else {suffix='手动-商品投放';group='手动-商品投放-ASIN';targets=record.targets.map((value,i)=>makeTarget('targets','asinExpandedFrom',value,value+' · 扩展',quotes[i]));}
+      cappedCount+=targets.filter(t=>t.capped).length;
+      allowedHighCount+=targets.filter(t=>t.highBidAllowed).length;
       const name=`${record.msku}-${suffix}-${batchTime}`,groupName=`${record.msku}-${group}-${batchTime}`;
       if(name.length>250||groupName.length>250)throw new Error('生成的活动/组名称超过250字符');
       campaigns.push({type:channel.type,name,budget:config.budget,currency:config.currency,bidding:'动态竞价-只降低',placements:{top:0,rest:0,product:0},audienceAdjustment:0,groups:[{name:groupName,defaultBid:config.budget/10,products:[{msku:record.msku,asin:record.asin}],targets}]});
       channel.status='ready';channel.reason='';
     }catch(error){channel.status='blocked';channel.reason=error.message;}
   }
-  return {model:MODEL_VERSION,previewOnly:true,sheet:record.sheet,row:record.row,shop:profile.alias,profileId:profile.profile_id,country:profile.country,currency:config.currency,product,campaigns,channels,effectiveParameters:{mode:'首轮默认模型',dailyBudget:config.budget,defaultBid:config.budget/10,minStock:0,minEnableStock:MIN_ACTIVE_STOCK,creationState:product.stock<MIN_ACTIVE_STOCK?'paused_only':'paused_or_enabled',bidRule:'建议下限×90%；无有效区间时日预算÷10',state:'仅预览'},fetchedAt,batchTime,warnings:[...record.warnings,...(product.stock<MIN_ACTIVE_STOCK?[`当前可售库存${product.stock}：仅可创建暂停活动，到货后请手动启用`]:[]),'创建前将重新核对库存、广告资格和同名活动',...(!product.parent?['接口未返回父子关系，请核对同父只选一个主推子体']:[])]};
+  const extraWarnings=[];
+  if(cappedCount)extraWarnings.push(`有${cappedCount}个目标原算竞价超过本站安全上限（${config.currency} ${config.maxBid.toFixed(2)}），已默认封顶；如需按原价投放请在预览勾选「放行高价」`);
+  if(allowedHighCount)extraWarnings.push(`有${allowedHighCount}个目标已勾选放行高于安全上限（${config.currency} ${config.maxBid.toFixed(2)}）的竞价，请确认首轮预算消耗风险`);
+  if(product.existingAds===true)extraWarnings.push('该主推MSKU在领星已有广告记录，请核对是否重复建投');
+  if(Array.isArray(product.siblingAds)&&product.siblingAds.length)extraWarnings.push(`同父体（${product.parent}）已有在投子体：${product.siblingAds.join('、')}，请核对“一父一主推”规则`);
+  if(product.costKnown&&(product.localSku===''||(product.cgPrice!==null&&product.cgPrice<=0)))extraWarnings.push('领星检测到该商品未配对本地SKU或采购价(cg_price)为0，请开投前补齐以保证毛利率核算准确');
+  return {model:MODEL_VERSION,previewOnly:true,sheet:record.sheet,row:record.row,shop:profile.alias,profileId:profile.profile_id,country:profile.country,currency:config.currency,product,campaigns,channels,effectiveParameters:{mode:'首轮默认模型',dailyBudget:config.budget,defaultBid:config.budget/10,maxBid:config.maxBid,minStock:0,minEnableStock:MIN_ACTIVE_STOCK,creationState:product.stock<MIN_ACTIVE_STOCK?'paused_only':'paused_or_enabled',bidRule:`紧密/同类/手动下限×90%，宽泛/关联下限×75%，安全上限${config.currency} ${config.maxBid.toFixed(2)}`,state:'仅预览'},fetchedAt,batchTime,warnings:[...record.warnings,...extraWarnings,...(product.stock<MIN_ACTIVE_STOCK?[`当前可售库存${product.stock}：仅可创建暂停活动，到货后请手动启用`]:[]),'创建前将重新核对库存、广告资格和同名活动',...(!product.parent?['接口未返回父子关系，请核对同父只选一个主推子体']:[])]};
 }
 export function totals(plans) {
   const sum={};for(const p of plans) {const s=sum[p.currency]??={products:0,campaigns:0,dailyBudget:0};s.products++;s.campaigns+=p.campaigns.length;s.dailyBudget+=p.campaigns.reduce((n,c)=>n+c.budget,0);}return sum;
