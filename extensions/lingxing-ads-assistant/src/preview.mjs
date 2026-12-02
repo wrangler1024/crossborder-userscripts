@@ -1,4 +1,4 @@
-import {AUTO_TYPES,selectedAutoTypes,channelInputs,buildPlan,calculateBid,SITES,clean,validSellableStock} from './model.mjs';
+import {AUTO_TYPES,selectedAutoTypes,channelInputs,buildPlan,calculateBid,bidOptionsFor,highBidTargetKey,SITES,clean,validSellableStock} from './model.mjs';
 
 export const previewQuoteKey=(key,value)=>key==='keywords'?clean(value).replace(/\s+/g,' ').toLowerCase():value;
 export function previewValues(record,key){
@@ -60,13 +60,22 @@ export function selectPreviewAuto(record,type,checked){
   const chosen=new Set(selectedAutoTypes(record));checked?chosen.add(type):chosen.delete(type);
   record.autoTypes=AUTO_TYPES.filter(t=>chosen.has(t));markPreviewEdit(record);return rebuildPreview(record);
 }
+export function togglePreviewHighBid(record,key,value,allowed){
+  requireEditablePreview(record);
+  if(!['auto','keywords','targets'].includes(key))throw new Error('投放渠道无效');
+  const targetKey=highBidTargetKey(key,value);
+  const current=new Set(Array.isArray(record.highBidConfirmed)?record.highBidConfirmed:[]);
+  if(allowed)current.add(targetKey);else current.delete(targetKey);
+  record.highBidConfirmed=[...current];
+  markPreviewEdit(record);return rebuildPreview(record);
+}
 export function applyPreviewQuotes(record,key,values,quotes,now=new Date().toISOString()){
   requireEditablePreview(record);
   if(!Array.isArray(quotes)||quotes.length!==values.length)throw new Error('建议竞价与目标数量不一致');
   const current=new Set(previewValues(record,key).map(v=>previewQuoteKey(key,v)));
   if(values.some(v=>!current.has(previewQuoteKey(key,v))))throw new Error('预览目标已经变化，请重新获取');
   // Validate the entire response before replacing any prices.
-  quotes.forEach(quote=>calculateBid(quote,SITES[record.profile.country].budget));
+  quotes.forEach((quote,i)=>calculateBid(quote,SITES[record.profile.country].budget,bidOptionsFor(record.profile.country,key,values[i],record)));
   values.forEach((value,i)=>{record.quoteBook[key][previewQuoteKey(key,value)]={...quotes[i],quotedAt:now};});
   return rebuildPreview(record);
 }
@@ -78,7 +87,7 @@ export function failPreviewQuotes(record,key,values,message,now=new Date().toISO
 }
 export function previewTargetBid(record,key,value){
   const quote=previewQuote(record,key,value);
-  try{return {status:'ready',...calculateBid(quote,SITES[record.profile.country].budget)};}
+  try{return {status:'ready',...calculateBid(quote,SITES[record.profile.country].budget,bidOptionsFor(record.profile.country,key,value,record))};}
   catch(error){return {status:'blocked',message:quote?.message||error.message,quotedAt:quote?.quotedAt};}
 }
 export function finalPreviewPlans(records){

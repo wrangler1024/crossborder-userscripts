@@ -10,9 +10,13 @@ function savedRecord(record){
   for(const key of ['issues','warnings','keywords','targets'])r[key]=draftStrings(record[key]);
   r.channelIssues={keywords:draftStrings(record.channelIssues?.keywords),targets:draftStrings(record.channelIssues?.targets)};
   if(record.autoTypes)r.autoTypes=draftStrings(record.autoTypes);
+  if(record.highBidConfirmed)r.highBidConfirmed=[...new Set(draftStrings(record.highBidConfirmed).filter(Boolean))];
   r.parameters=draftPick(record.parameters,DETAIL_PARAMETERS.map(p=>p.name));
   if(record.profile)r.profile=draftPick(record.profile,['alias','profile_id','country','real_status']);
-  if(record.product)r.product=draftPick(record.product,['asin','msku','title','image','stock','status','parent','stockSource','eligibility','existingAds']);
+  if(record.product){
+    r.product=draftPick(record.product,['asin','msku','title','image','stock','status','parent','stockSource','eligibility','existingAds','localSku','cgPrice','costKnown']);
+    if(Array.isArray(record.product.siblingAds))r.product.siblingAds=draftStrings(record.product.siblingAds);
+  }
   if(record.quoteBook){
     r.quoteBook={};
     for(const key of ['auto','keywords','targets']){

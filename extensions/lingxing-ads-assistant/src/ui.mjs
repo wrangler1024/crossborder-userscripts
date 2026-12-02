@@ -1,6 +1,6 @@
-import {SITES,MODEL_VERSION,APP_VERSION,MIN_ACTIVE_STOCK,resolveProfile,validateProduct,timestamp,totals,clean,channelInputs,AUTO_TYPES,AUTO_LABELS,selectedAutoTypes} from './model.mjs';
+import {SITES,MODEL_VERSION,APP_VERSION,MIN_ACTIVE_STOCK,resolveProfile,validateProduct,findSiblingAds,timestamp,totals,clean,channelInputs,AUTO_TYPES,AUTO_LABELS,selectedAutoTypes} from './model.mjs';
 import {observeSession,createClient} from './client.mjs';
-import {initializePreview,finalPreviewPlans,previewValues,previewQuote,previewTargetBid,addPreviewKeyword,removePreviewKeyword,selectPreviewAuto,applyPreviewQuotes,failPreviewQuotes} from './preview.mjs';
+import {initializePreview,finalPreviewPlans,previewValues,previewQuote,previewTargetBid,addPreviewKeyword,removePreviewKeyword,selectPreviewAuto,togglePreviewHighBid,applyPreviewQuotes,failPreviewQuotes} from './preview.mjs';
 import {refreshGroupValues,quoteHealth,productImageUrl} from './refresh.mjs';
 import {createRetryQueue} from './retry.mjs';
 import {previewSnapshot,restorePreview,previewScope,extensionDraftTransport,createDraftStore} from './persistence.mjs';
@@ -119,7 +119,7 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     for(const r of state.records){r.plan=null;r.product=null;r.previewValidated=false;r.profile=null;r.quoteBook=null;r.error='';r.status=r.issues.length?'blocked':'pending';}render();
     try{
       state.profiles=await client.profiles(signal);if(generation!==state.generation)return;
-      const parents=new Map();
+      const parents=new Map(),siblingCache=new Map();
       for(const [i,r] of state.records.entries()){
         if(signal.aborted||generation!==state.generation)break;
         r.plan=null;r.product=null;r.error='';if(r.issues.length){r.status='blocked';continue;}
@@ -129,7 +129,18 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
           const products=await client.products(profile,r.msku,signal);
           if(generation!==state.generation)return;
           r.product=validateProduct(r,profile,products);
-          if(r.product.parent){const key=`${profile.profile_id}:${r.product.parent}`;if(parents.has(key)){const prior=parents.get(key);prior.plan=null;prior.previewValidated=false;prior.status='blocked';prior.error='ERP识别到本批同父多个主推子体';throw new Error('ERP识别到本批同父多个主推子体')}parents.set(key,r)}
+          if(r.product.parent){
+            const key=`${profile.profile_id}:${r.product.parent}`;
+            if(parents.has(key)){const prior=parents.get(key);prior.plan=null;prior.previewValidated=false;prior.status='blocked';prior.error='ERP识别到本批同父多个主推子体';throw new Error('ERP识别到本批同父多个主推子体')}
+            parents.set(key,r);
+            try{
+              let parentProducts=siblingCache.get(key);
+              if(!parentProducts){parentProducts=await client.products(profile,r.product.parent,signal);siblingCache.set(key,parentProducts);}
+              if(generation!==state.generation)return;
+              const extraSiblings=findSiblingAds(parentProducts,profile.profile_id,r.product.parent,r.product.msku);
+              r.product.siblingAds=[...new Set([...(r.product.siblingAds||[]),...extraSiblings])].sort();
+            }catch(sibErr){if(signal.aborted||sibErr.name==='AbortError')throw sibErr;}
+          }
           const suggestions=await client.suggestions(profile,r,signal);if(generation!==state.generation)return;
           initializePreview(r,profile,r.product,suggestions,state.batchTime);
         }catch(e){if(signal.aborted||generation!==state.generation)return;r.status='blocked';r.error=e.message;if(e.product)r.product=e.product;}
@@ -216,6 +227,13 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     try{
       selectPreviewAuto(r,type,checked);r.editError='';state.notice='自动投放选择已更新；只把勾选目标纳入活动清单。';
       if(checked&&(!previewQuote(r,'auto',type)||previewQuote(r,'auto',type).status==='error')){render();void persistPreview();void refreshQuotes(r,'auto');return;}
+    }catch(error){r.editError=error.message;}render();void persistPreview();
+  }
+  function toggleHighBid(r,key,value,allowed){
+    if(state.running||state.creating||state.localLoading)return;
+    try{
+      togglePreviewHighBid(r,key,value,allowed);r.editError='';
+      state.notice=allowed?'已为该目标放行高于安全上限的竞价；确认创建前请留意首轮消耗风险。':'已恢复该目标的站点安全竞价上限封顶。';
     }catch(error){r.editError=error.message;}render();void persistPreview();
   }
   function renderStatus(){if(!shadow)return;const n=shadow.querySelector('#session');if(n)n.textContent=session.ready?'领星会话已就绪':'请等待领星加载；未就绪时刷新页面';}
@@ -344,7 +362,7 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     const section=el('section',{class:'campaign','data-channel':key},el('div',{class:'campaign-heading'},el('h3',{},el('span',{class:'campaign-number'},number),el('span',{},label)),el('span',{class:'budget'},c?`日预算 ${money(c.budget,c.currency)}`:'未纳入活动预算')));
     if(g)section.append(el('dl',{class:'names'},el('dt',{},'活动'),el('dd',{},c.name),el('dt',{},'广告组'),el('dd',{},g.name)));
     else section.append(el('p',{class:'muted'},r.plan.channels.find(c=>c.key===key)?.reason||'当前没有可用投放目标'));
-    section.append(el('p',{class:'muted'},`组默认价 ${money(config.budget/10,config.currency)} · 动态竞价只降低 · 广告位加价0%`));
+    section.append(el('p',{class:'muted'},`组默认价 ${money(config.budget/10,config.currency)} · 安全竞价上限 ${money(config.maxBid,config.currency)} · 动态竞价只降低 · 广告位加价0%`));
     section.append(el('div',{class:'refresh-wait','aria-live':'polite',hidden:true}));
     const headers=[...(key==='auto'?['投放']:[]),'投放目标','建议下限','原始计算','预览竞价','依据',...(key==='keywords'?['操作']:[])];
     const rows=values.map((value,index)=>{
@@ -352,11 +370,15 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
       const label=key==='auto'?AUTO_LABELS[AUTO_TYPES.indexOf(value)]:key==='targets'?value+' · 扩展':value;
       const lower=el('div',{class:'quote-lower'},el('span',{class:'quote-lower-value'},!selected?'未选用':ready?(bid.lower===null?'未返回':money(bid.lower,config.currency)):'待获取'));
       if(selected&&!inputErrors)lower.append(el('button',{class:'refresh-quote','data-target':value,'data-idle-text':'刷新',disabled:state.running,title:`刷新本商品本组全部${chosen.length}个目标，包括已有建议价的目标`,'aria-label':`刷新${label}所在组的建议价`,onclick:()=>refreshQuotes(r,key)},'刷新'));
-      const explanation=ready?(bid.note||bid.source):bid.message;
-      const sourceLine=el('div',{class:'quote-source-line'},el('span',{class:ready?(bid.fallback?'pill fallback':'pill'):'pill quote-error'},ready?(bid.fallback?'备用价':'下限×90%'):'待处理'));
+      const explanation=ready?(bid.capped?`${bid.rule}${bid.note?`；${bid.note}`:''}`:(bid.highBidAllowed?bid.rule:(bid.note||bid.source))):bid.message;
+      const pillClass=ready?(bid.capped?'pill capped':bid.highBidAllowed?'pill high-bid-allowed':bid.fallback?'pill fallback':bid.multiplier<.9?'pill gradient':'pill'):'pill quote-error';
+      const pillText=ready?(bid.capped?'已封顶':bid.highBidAllowed?'高价已放行':bid.fallback?(bid.fallbackMultiplier<1?`备用×${Math.round(bid.fallbackMultiplier*100)}%`:'备用价'):(bid.multiplier<.9?`下限×${Math.round(bid.multiplier*100)}%`:'下限×90%')):'待处理';
+      const sourceLine=el('div',{class:'quote-source-line'},el('span',{class:pillClass},pillText));
       if(selected&&bid.quotedAt)sourceLine.append(el('time',{class:'quote-time',datetime:bid.quotedAt,title:`建议价获取时间：${new Date(bid.quotedAt).toLocaleString()}`},new Date(bid.quotedAt).toLocaleTimeString()));
-      const source=selected?el('div',{class:'quote-source'},sourceLine,el('small',{class:'source',title:explanation},explanation)):el('small',{class:'muted'},'不纳入本次活动');
-      const cells=[el('span',{class:selected?'':'unselected'},label),lower,ready?String(bid.raw):'—',ready?el('b',{class:selected?'':'unselected'},money(bid.bid,config.currency)):'—',source];
+      const highBidToggle=ready&&bid.exceedsCap?el('label',{class:'high-bid-toggle'},el('input',{type:'checkbox',checked:!!bid.highBidAllowed,disabled:state.running,'data-high-bid':`${key}:${value}`,'aria-label':`放行高价 ${label}`,onchange:e=>toggleHighBid(r,key,value,e.target.checked)}),el('small',{},`放行高价（原算 ${money(bid.uncappedBid,config.currency)}）`)):null;
+      const source=selected?el('div',{class:'quote-source'},sourceLine,highBidToggle,el('small',{class:'source',title:explanation},explanation)):el('small',{class:'muted'},'不纳入本次活动');
+      const bidCell=ready?el('b',{class:(selected?'':'unselected')+(bid.capped?' bid-capped':bid.highBidAllowed?' bid-high-allowed':'')},money(bid.bid,config.currency)):'—';
+      const cells=[el('span',{class:selected?'':'unselected'},label),lower,ready?String(bid.raw):'—',bidCell,source];
       if(key==='auto')cells.unshift(el('label',{class:'auto-choice'},el('input',{type:'checkbox',checked:selected,disabled:state.running,'data-auto-type':value,'aria-label':`投放${label}`,onchange:e=>toggleAuto(r,value,e.target.checked)}),el('small',{},selected?'选用':'未选')));
       if(key==='keywords')cells.push(el('button',{class:'remove-keyword','data-keyword-index':index,'data-static-disabled':!!inputErrors,disabled:state.running||!!inputErrors,'aria-label':`剔除关键词 ${value}`,onclick:()=>removeKeyword(r,index)},'剔除'));
       return cells;
@@ -372,10 +394,19 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
   }
   function renderDetail(){
     const container=shadow.querySelector('#detail');container.replaceChildren();const r=state.records[state.active];
-    if(!r){container.append(el('div',{class:'empty'},el('h2',{},'先做自动，按需补充手动渠道'),el('p',{},'店铺、主推MSKU和主推ASIN必填。只填商品信息，预览一个自动活动；填写有效关键词或扩展ASIN，再增加对应活动。'),table(['站点','单活动预算','默认／备用价'],Object.entries(SITES).map(([c,v])=>[c,money(v.budget,v.currency),money(v.budget/10,v.currency)])),el('p',{class:'muted'},'详细模板前五列手填，其余保留默认。广泛词选填1–5个，扩展ASIN选填3–5个；单元格内每行一个。留空跳过；错误单独提示，不自动删掉错误内容凑数。')));return;}
+    if(!r){container.append(el('div',{class:'empty'},el('h2',{},'先做自动，按需补充手动渠道'),el('p',{},'店铺、主推MSKU和主推ASIN必填。只填商品信息，预览一个自动活动；填写有效关键词或扩展ASIN，再增加对应活动。'),table(['站点','单活动预算','默认／备用价','安全竞价上限'],Object.entries(SITES).map(([c,v])=>[c,money(v.budget,v.currency),money(v.budget/10,v.currency),money(v.maxBid,v.currency)])),el('p',{class:'muted'},'详细模板前五列手填，其余保留默认。自动投放默认紧密/同类下限×90%、宽泛/关联下限×75%；超上限自动封顶并支持单目标放行。广泛词选填1–5个，扩展ASIN选填3–5个；单元格内每行一个。')));return;}
     container.append(el('div',{class:'detail-heading'},el('div',{},el('div',{class:'eyebrow'},`${r.site} · ${r.sheet} 第${r.row}行`),el('h2',{},r.msku),el('p',{class:'muted'},r.asin))));
     const errors=[...r.issues,...(r.error?[r.error]:[])];if(errors.length)container.append(el('div',{class:'message error'},el('b',{},'待处理'),el('ul',{},errors.map(s=>el('li',{},s)))));
-    if(r.product){const p=r.product;const product=el('div',{class:'product'},el('div',{},el('b',{title:p.title},p.title),el('p',{},'Listing在售 · ',el('span',{class:p.stock<MIN_ACTIVE_STOCK?'stock-detail-warning':''},`校验时可售库存 ${p.stock} 件${p.stock<MIN_ACTIVE_STOCK?" · 仅可创建暂停活动":""}`)),el('small',{class:'muted'},p.stockSource)));try{const u=new URL(p.image);if(u.protocol==='https:'&&/(?:\.|-)amazon\.(?:com|cn)$/.test(u.hostname))product.prepend(el('img',{src:u.href,alt:'商品图片',referrerpolicy:'no-referrer'}));}catch{}container.append(product);}
+    if(r.product){
+      const p=r.product;
+      const productNotes=[];
+      if(p.existingAds===true)productNotes.push('该MSKU在领星已有广告记录');
+      if(Array.isArray(p.siblingAds)&&p.siblingAds.length)productNotes.push(`同父体已有在投子体：${p.siblingAds.join('、')}`);
+      if(p.costKnown&&(p.localSku===''||(p.cgPrice!==null&&p.cgPrice<=0)))productNotes.push('未配对本地SKU或采购价为0');
+      const product=el('div',{class:'product'},el('div',{},el('b',{title:p.title},p.title),el('p',{},'Listing在售 · ',el('span',{class:p.stock<MIN_ACTIVE_STOCK?'stock-detail-warning':''},`校验时可售库存 ${p.stock} 件${p.stock<MIN_ACTIVE_STOCK?" · 仅可创建暂停活动":""}`)),...(productNotes.length?[el('p',{class:'product-risk-note'},'风险提示：'+productNotes.join('；'))]:[]),el('small',{class:'muted'},p.stockSource)));
+      try{const u=new URL(p.image);if(u.protocol==='https:'&&/(?:\.|-)amazon\.(?:com|cn)$/.test(u.hostname))product.prepend(el('img',{src:u.href,alt:'商品图片',referrerpolicy:'no-referrer'}));}catch{}
+      container.append(product);
+    }
     container.append(channelSummary(r));
     if(!r.plan){if(r.status!=='blocked')container.append(el('p',{class:'muted'},r.status==='checking'?'正在读取商品、库存和建议区间…':'点击「校验并生成预览」读取当前领星数据。'));return;}
     const p=r.plan;container.append(el('div',{class:'meta'},el('span',{},`${p.campaigns.length}个活动 / ${p.campaigns.length}个组 / 1个主推商品`),el('span',{},`本款计划日预算 ${money(p.campaigns.reduce((n,c)=>n+c.budget,0),p.currency)}`)));
@@ -402,7 +433,7 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     renderDetail();shadow.querySelector('#detail').scrollTop=scrollTop;updateControls();
   }
   const style=`:host{all:initial;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:#183042}*{box-sizing:border-box}button,select,input{font:inherit}button{cursor:pointer;border:1px solid #cbd7df;border-radius:8px;background:white;color:#183042;padding:8px 13px}button:hover{background:#f0f5f8}button:disabled{opacity:.45;cursor:default}.primary{background:#185cc9;border-color:#185cc9;color:#fff}.primary:hover{background:#124da9}.backdrop{position:fixed;inset:0;background:#10253660;z-index:2147483601;display:grid;place-items:center}.panel{background:#f7f9fc;border:1px solid #d8e1e8;border-radius:14px;width:min(1240px,calc(100vw - 36px));height:min(880px,calc(100vh - 36px));box-shadow:0 20px 70px #05213c44;display:flex;flex-direction:column;overflow:hidden}header{padding:18px 24px;background:#142e47;color:white;display:flex;justify-content:space-between;align-items:center}h1,h2,h3,p{margin:0 0 8px}h1{font-size:20px;letter-spacing:.4px}h2{font-size:21px;word-break:break-all}h3{font-size:16px}header small{color:#bed0e2}header button{background:transparent;color:white;border-color:#66829b}.toolbar{padding:14px 20px;display:flex;gap:9px;align-items:center;flex-wrap:wrap;background:white}.toolbar select{max-width:160px;padding:8px;border:1px solid #cbd7df;border-radius:8px}.upload{border:1px dashed #83a3c5;border-radius:8px;padding:8px 12px;background:#f3f7fc;cursor:pointer}.upload input{max-width:220px}.status-line{padding:0 22px 12px;background:white;color:#557080;font-size:12px}#notice{padding:9px 22px;background:#ebf2fa;color:#294d75;min-height:40px}#summary{padding:12px 22px;display:flex;gap:16px;flex-wrap:wrap;border-bottom:1px solid #dce5eb;font-weight:600}.workspace{display:grid;grid-template-columns:248px 1fr;min-height:0;flex:1}aside{overflow:auto;padding:14px;border-right:1px solid #dce5eb;background:#f2f6fa}.record{width:100%;display:block;text-align:left;margin-bottom:9px;background:white;padding:12px;overflow:hidden}.record b,.record small{display:block;word-break:break-all}.record small{color:#607583;margin-top:5px}.record.selected{border-color:#2c6dc8;box-shadow:inset 3px 0 #2c6dc8}.record-status{font-size:11px;float:right;margin-left:5px}.ready{color:#16725d}.partial{color:#9a660e}.blocked{color:#b3403a}.checking{color:#185cc9}main{padding:22px;overflow:auto;min-width:0;background:white}.empty{max-width:700px;margin:35px auto}.empty p{color:#617787;margin-bottom:25px}.eyebrow{font-size:12px;color:#607583;margin-bottom:6px}.product{padding:14px;background:#f3f7fa;border-radius:10px;display:flex;gap:16px;margin-bottom:16px}.product img{width:68px;height:68px;object-fit:contain;flex-shrink:0;background:white;border-radius:6px}.muted{color:#6a7e8d;font-size:12px}.meta{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:#547086;margin:15px 0}.campaign{border:1px solid #dce5eb;border-radius:10px;margin:18px 0;padding:16px}.campaign-heading{display:flex;justify-content:space-between;gap:12px}.budget{font-weight:600;color:#185cc9;white-space:nowrap}.names{display:grid;grid-template-columns:48px 1fr;gap:4px 10px;font-size:12px;margin:10px 0;color:#4c6575}.names dt{color:#748996}.names dd{margin:0;overflow-wrap:anywhere}.table-wrap{overflow:auto;margin-top:12px}table{border-collapse:collapse;width:100%;text-align:left;font-size:12px}th{background:#f0f5f8;color:#526c7d;font-weight:600;padding:9px}td{padding:11px 9px;border-bottom:1px solid #e8edf2;vertical-align:top;overflow-wrap:anywhere}td:first-child{min-width:130px}th:nth-child(2),td:nth-child(2){min-width:88px}.source{display:block;color:#6a7e8d;max-width:240px;margin-top:4px;line-height:1.5}.pill{display:inline-block;border-radius:4px;background:#e8f3ef;color:#21684e;padding:1px 6px;white-space:nowrap}.fallback{background:#fff2da;color:#8e5a12}.message{padding:13px 16px;border-radius:8px;margin:15px 0;font-size:12px}.message ul{padding-left:20px;margin:8px 0}.error{background:#fff0ee;border:1px solid #f1c2bc;color:#a43930}.notice{background:#f5f7fa;color:#5d7281}.notice p{margin:8px 0}footer{padding:9px 22px;border-top:1px solid #e0e7ee;display:flex;justify-content:space-between;font-size:11px;color:#718697}footer a{color:#30649c} [hidden]{display:none!important}@media(max-width:800px){.workspace{grid-template-columns:175px 1fr}.toolbar{padding:10px;gap:6px}.panel{width:calc(100vw - 12px);height:calc(100vh - 12px)}main{padding:12px}header{padding:12px}.campaign-heading{display:block}.budget{font-size:12px}}`;
-  const editorStyle=`.record-footer{display:flex;justify-content:space-between;align-items:flex-end;gap:6px;clear:both}.record-footer .record-count{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.record-footer .record-stock{flex-shrink:0;white-space:nowrap;font-size:11px;color:#326449}.record-footer .low-stock{color:#b3403a}.preview-authority{padding:9px 12px;border-left:3px solid #3e7bcc;background:#f0f5fc;font-size:12px;color:#365b84}.refresh-quote{display:block;padding:3px 6px;margin-top:5px;font-size:11px;color:#185cc9}.quote-error{color:#a43930;background:#fff0ee}.quote-time{display:block;color:#82919c;font-size:10px;margin-top:4px}.auto-choice{display:flex;align-items:center;gap:5px;white-space:nowrap}.auto-choice input{accent-color:#185cc9;width:16px;height:16px}.auto-choice small{font-size:10px}.unselected{color:#8998a4}.campaign[data-channel=auto] th:first-child,.campaign[data-channel=auto] td:first-child{min-width:66px;width:66px}.remove-keyword{font-size:12px;padding:5px 8px;color:#a43930;white-space:nowrap}.keyword-editor{display:flex;gap:8px;margin:14px 0 8px}.keyword-editor input{min-width:0;flex:1;padding:9px 10px;border:1px solid #bacbd9;border-radius:7px;color:#183042;background:white}.keyword-editor button{flex-shrink:0}.edit-error{font-size:12px;color:#a43930;margin-top:8px}.skipped{color:#71818b}@media(max-width:800px){.record-footer{flex-wrap:wrap}.record-footer .record-stock{margin-left:auto}.keyword-editor{flex-wrap:wrap}.keyword-editor input{flex-basis:100%}.campaign{padding:12px}}`;
+  const editorStyle=`.record-footer{display:flex;justify-content:space-between;align-items:flex-end;gap:6px;clear:both}.record-footer .record-count{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.record-footer .record-stock{flex-shrink:0;white-space:nowrap;font-size:11px;color:#326449}.record-footer .low-stock{color:#b3403a}.preview-authority{padding:9px 12px;border-left:3px solid #3e7bcc;background:#f0f5fc;font-size:12px;color:#365b84}.refresh-quote{display:block;padding:3px 6px;margin-top:5px;font-size:11px;color:#185cc9}.quote-error{color:#a43930;background:#fff0ee}.pill.capped{background:#fff3cd;color:#8a5300}.pill.high-bid-allowed{background:#ffe5e2;color:#a43930}.pill.gradient{background:#e5f1fc;color:#185cc9}.bid-capped{color:#8a5300}.bid-high-allowed{color:#a43930}.high-bid-toggle{display:inline-flex;align-items:center;gap:5px;margin-top:5px;font-size:11px;color:#8a5300;cursor:pointer}.high-bid-toggle input{accent-color:#b3403a;width:14px;height:14px}.product-risk-note{margin:4px 0 6px;padding:5px 8px;border-radius:6px;background:#fff5e6;border:1px solid #f0c987;color:#8a5300;font-size:12px}.quote-time{display:block;color:#82919c;font-size:10px;margin-top:4px}.auto-choice{display:flex;align-items:center;gap:5px;white-space:nowrap}.auto-choice input{accent-color:#185cc9;width:16px;height:16px}.auto-choice small{font-size:10px}.unselected{color:#8998a4}.campaign[data-channel=auto] th:first-child,.campaign[data-channel=auto] td:first-child{min-width:66px;width:66px}.remove-keyword{font-size:12px;padding:5px 8px;color:#a43930;white-space:nowrap}.keyword-editor{display:flex;gap:8px;margin:14px 0 8px}.keyword-editor input{min-width:0;flex:1;padding:9px 10px;border:1px solid #bacbd9;border-radius:7px;color:#183042;background:white}.keyword-editor button{flex-shrink:0}.edit-error{font-size:12px;color:#a43930;margin-top:8px}.skipped{color:#71818b}@media(max-width:800px){.record-footer{flex-wrap:wrap}.record-footer .record-stock{margin-left:auto}.keyword-editor{flex-wrap:wrap}.keyword-editor input{flex-basis:100%}.campaign{padding:12px}}`;
   function mount(){
     if(document.getElementById('lingxing-ad-preview-assistant')){session.dispose();releaseRuntime();return;}
     host=el('div',{id:'lingxing-ad-preview-assistant','data-runtime':runtime.channel||'extension'});document.documentElement.append(host);shadow=host.attachShadow({mode:'open'});
