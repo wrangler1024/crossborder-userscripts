@@ -12,6 +12,7 @@
 
 | 脚本 | 解决的问题 | 一键安装 |
 |---|---|---|
+| **深孚 ERP 可发货预览** | 按库存归属预览现货与可加工套数，带入 FBA 发货计划 | [油猴一键安装](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ship-ready-preview/lingxing-ship-ready-preview.user.js) / [Chrome 扩展包](https://github.com/wrangler1024/crossborder-userscripts/releases/tag/lingxing-ship-ready-preview-v0.1.17) |
 | **领星 ERP 禁用双指滑动后退** | 在领星查看宽表格（如「产品表现」）时，左右拖动误触发浏览器后退 | [一键安装](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-disable-swipe-back/lingxing-disable-swipe-back.user.js) |
 
 ## 🧪 新开发脚本（待验收）
