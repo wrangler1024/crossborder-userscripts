@@ -202,18 +202,24 @@
     const next = button("下一页", () => changePage(1), "secondary");
     pagination.append(previous, pageNumber, next);
     const selection = element("div", undefined, "selection");
+    const selectAll = element("input");
+    selectAll.type = "checkbox";
+    selectAll.disabled = true;
+    selectAll.addEventListener("change", () => selectFilteredProducts(view));
+    const selectAllLabel = element("label", undefined, "select-all");
+    selectAllLabel.append(selectAll, "全选筛选结果（跨页）");
     const selectedCount = element("span", "已选 0 条");
     selectedCount.setAttribute("role", "status");
     const create = button("创建发货计划", () => void createShipmentPlan(view), "create-plan");
     create.disabled = true;
-    selection.append(selectedCount, create);
+    selection.append(selectAllLabel, selectedCount, create);
     footer.append(selection, pagination);
     dialog.append(header, controls, status, contents, footer);
     document.body.append(dialog);
 
     view = {
       warehouse, scope, query, type, clearType, shop, refresh, status, contents, pagination, pageNumber, previous, next,
-      selectedCount, create, selected: new Set(), owners, ownerToggle, ownerOptions, clearOwners, page: 1
+      selectAll, selectedCount, create, selected: new Set(), owners, ownerToggle, ownerOptions, clearOwners, page: 1
     };
     const resetPage = () => {
       view.page = 1;
@@ -940,10 +946,34 @@
     }
   }
 
+  function isSelectable(item) {
+    return item.planSources.length > 0;
+  }
+
+  function selectFilteredProducts(state) {
+    const { selectAll, selectableResults, selected, contents } = state;
+    const checked = selectAll.checked;
+    for (const item of selectableResults) {
+      if (checked) selected.add(item);
+      else selected.delete(item);
+    }
+    for (const checkbox of contents.querySelectorAll(".product-checkbox:enabled")) {
+      checkbox.checked = checked;
+    }
+    updateSelection(state);
+  }
+
   function updateSelection(state) {
-    const count = state.selected.size;
-    state.selectedCount.textContent = "已选 " + number.format(count) + " 个 SKU";
-    state.create.disabled = !count || state.refresh.disabled;
+    const { selected, selectableResults, selectAll } = state;
+    const inFilter = selectableResults.filter(item => selected.has(item)).length;
+    const outsideFilter = selected.size - inFilter;
+    const total = selectableResults.length;
+    state.selectedCount.textContent = "已选 " + number.format(selected.size) + " 个 SKU" +
+      (outsideFilter ? "（筛选外 " + number.format(outsideFilter) + " 个）" : "");
+    selectAll.checked = total > 0 && inFilter === total;
+    selectAll.indeterminate = inFilter > 0 && inFilter < total;
+    selectAll.disabled = !total || state.refresh.disabled;
+    state.create.disabled = !selected.size || state.refresh.disabled;
   }
 
   function visibleElement(nodes, matches) {
@@ -1318,7 +1348,7 @@
     const row = element("tr");
     const details = element("td");
     const state = view;
-    const selectable = item.planSources.length > 0;
+    const selectable = isSelectable(item);
     const product = element("div", undefined, "selectable-product");
     const select = element("input", undefined, "product-checkbox");
     select.type = "checkbox";
@@ -1514,6 +1544,13 @@
     state.clearOwners.disabled = !state.owners.size;
     const ownerLabels = Array.from(state.owners, name => name || "未设置负责人");
     state.ownerToggle.title = ownerLabels.join("、") || "全部 ERP SKU 负责人";
+    const needle = query.value.trim().toLowerCase();
+    const matching = results?.filter(item => (
+      (!type.value || item.type === type.value) &&
+      (!state.owners.size || (item.skuOwners.length ? item.skuOwners : [""]).some(name => state.owners.has(name))) &&
+      [item.sku, item.name, item.shops, item.fnsku, item.msku].some(value => value.toLowerCase().includes(needle))
+    )) ?? [];
+    state.selectableResults = matching.filter(isSelectable);
     updateSelection(state);
     contents.replaceChildren();
     pagination.hidden = true;
@@ -1523,12 +1560,6 @@
       return;
     }
     status.classList.remove("error");
-    const needle = query.value.trim().toLowerCase();
-    const matching = results.filter(item => (
-      (!type.value || item.type === type.value) &&
-      (!state.owners.size || (item.skuOwners.length ? item.skuOwners : [""]).some(name => state.owners.has(name))) &&
-      [item.sku, item.name, item.shops, item.fnsku, item.msku].some(value => value.toLowerCase().includes(needle))
-    ));
     const pages = Math.max(1, Math.ceil(matching.length / displaySize));
     state.page = Math.min(pages, Math.max(1, state.page));
     status.textContent = "符合 " + number.format(matching.length) + " 个成品 SKU";

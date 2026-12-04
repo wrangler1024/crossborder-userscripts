@@ -324,7 +324,17 @@
 
 #sf-ship-ready .pagination[hidden] { display: none; }
 
-#sf-ship-ready .selection { display: flex; align-items: center; gap: 10px; }
+#sf-ship-ready .selection { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+#sf-ship-ready .select-all { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+#sf-ship-ready .select-all input {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  padding: 0;
+  accent-color: #147252;
+}
+#sf-ship-ready .select-all:has(:disabled) { color: #697c74; }
 #sf-ship-ready .create-plan:enabled { background: #14684d; border-color: #14684d; color: white; }
 #sf-ship-ready .create-plan:hover:enabled { background: #0b573e; }
 

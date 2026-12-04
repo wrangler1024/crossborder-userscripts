@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         深孚 ERP 可发货预览
 // @namespace    crossborder-userscripts/lingxing-ship-ready-preview
-// @version      0.1.17
+// @version      0.1.18
 // @description  在领星仓库库存页预览有现货或可现场加工的成品，勾选后创建发货计划。
 // @match        https://erp.lingxing.com/erp/*
 // @run-at       document-idle

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "深孚 ERP 可发货预览",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "在领星仓库库存页预览有现货或可现场加工的成品，勾选后创建发货计划。",
   "minimum_chrome_version": "111",
   "content_scripts": [
