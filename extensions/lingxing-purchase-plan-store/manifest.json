@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "领星采购计划店铺带入",
+  "version": "0.1.1",
+  "description": "从领星采购计划生成采购单时，按原计划为组合产品拆出的单品带入店铺。",
+  "minimum_chrome_version": "111",
+  "content_scripts": [
+    {
+      "matches": ["https://erp.lingxing.com/erp/*"],
+      "js": ["autofill.js"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    }
+  ]
+}
