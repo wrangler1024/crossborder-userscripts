@@ -152,6 +152,182 @@ test('outside the product page the script stays idle', () => {
   window.__lxpcp.dispose();
 });
 
+function presetFixture(columns, seed = {}, fetch) {
+  const { context, window } = loadUserscript();
+  const storage = new Map(Object.entries(seed));
+  const writes = [];
+  const readers = [];
+  let rejectedKey;
+  context.console = { warn() {} };
+  context.localStorage = {
+    getItem: (key) => storage.get(key) ?? null,
+    setItem(key, value) {
+      writes.push(key);
+      if (key === rejectedKey) throw new Error('QuotaExceededError');
+      storage.set(key, value);
+    },
+  };
+  context.FileReader = class {
+    readAsText(file) {
+      readers.push(this);
+      this.result = file.text;
+    }
+  };
+  context.fetch = fetch;
+  context.document.contains = () => true;
+  const pvm = { tableFullColumn: columns };
+  const draft = { host: { customColumnKey: 'asin' }, panel: { __vue__: pvm }, pvm };
+  vm.createContext(context);
+  vm.runInContext(user.replace(/\}\)\(\);\s*$/, `
+    window.fixture = { S, BUILTIN, openImport, closeDialog, readFile, confirmImport,
+      deleteImported, getImportedPresets, resolvePreset, isDraftPreset, applyToDraft, refreshRemotePresets };
+  })();`), context);
+  const api = window.fixture;
+  const dialog = { classList: { toggle() {} }, innerHTML: '' };
+  api.S.ctx = draft;
+  api.S.els.dlgwrap = dialog;
+  return {
+    ...api, draft, dialog, storage, writes, readers,
+    rejectWritesTo(key) { rejectedKey = key; },
+  };
+}
+
+const col = (property, options = {}) => ({ property, visible: true, ...options });
+const fileOf = (name, columns, fixedCount) => {
+  const text = JSON.stringify([{ name, columns, fixedCount }]);
+  return { name: name + '.json', size: Buffer.byteLength(text), text };
+};
+
+test('failed same-name import preserves legacy presets and allows retry', () => {
+  const oldKey = 'lxpcp.mine.v1';
+  const priorImports = 'lxpcp.imported.v1';
+  const importedKey = 'lxpcp.imported.v2';
+  const old = JSON.stringify([{ name: '巡检', columns: ['quantity'] }]);
+  const prior = JSON.stringify([{ name: '库存', columns: ['quantity'] }]);
+  const f = presetFixture([col('quantity'), col('profit')], { [oldKey]: old, [priorImports]: prior });
+  f.openImport();
+  f.readFile(fileOf('巡检', ['profit']));
+  f.readers[0].onload();
+  f.rejectWritesTo(importedKey);
+  f.confirmImport();
+  assert.equal(f.storage.get(oldKey), old);
+  assert.equal(f.storage.get(priorImports), prior);
+  assert.deepEqual(f.writes, [importedKey]);
+  assert.deepEqual(Array.from(f.getImportedPresets(), (p) => p.name), ['库存', '巡检']);
+  assert.equal(f.S.loaded, null);
+  assert.match(f.dialog.innerHTML, /导入失败/);
+
+  f.rejectWritesTo(null);
+  f.confirmImport();
+  assert.equal(f.S.loaded.name, '巡检');
+  let saved = f.getImportedPresets();
+  assert.equal(saved[1].columns[0], 'profit');
+  saved.forEach((p) => f.deleteImported(p));
+  saved = f.getImportedPresets();
+  assert.equal(saved.length, 0, 'empty migrated list does not resurrect legacy presets');
+  assert.equal(f.storage.get(oldKey), old);
+});
+
+test('selecting a replacement file disables confirmation and only the latest read updates the preview', () => {
+  const f = presetFixture([col('quantity'), col('profit')]);
+  f.openImport();
+  f.readFile(fileOf('A', ['quantity']));
+  f.readers[0].onload();
+  assert.equal(f.S.dialog.file.name, 'A.json');
+  f.readFile(fileOf('B', ['quantity']));
+  assert.equal(f.S.dialog.file, null);
+  assert.match(f.dialog.innerHTML, /data-dlg-ok disabled/);
+  f.confirmImport();
+  assert.equal(f.writes.length, 0);
+  f.readFile(fileOf('C', ['profit']));
+  f.readers[2].onload();
+  f.readers[1].onload();
+  f.readers[1].onerror();
+  assert.equal(f.S.dialog.file.name, 'C.json');
+  f.confirmImport();
+  assert.equal(f.getImportedPresets()[0].name, 'C');
+});
+
+test('a completed read from a closed import dialog does not affect a new dialog', () => {
+  const f = presetFixture([col('quantity')]);
+  f.openImport();
+  f.readFile(fileOf('A', ['quantity']));
+  f.closeDialog();
+  f.openImport();
+  f.readers[0].onload();
+  assert.equal(f.S.dialog.file, null);
+  assert.match(f.dialog.innerHTML, /data-dlg-ok disabled/);
+});
+
+test('import keeps the original fixed column positions and stores columns unavailable in this dimension', () => {
+  const f = presetFixture([col('volume', { title: '销量' }), col('profit'), col('price'), col('refund')]);
+  f.openImport();
+  f.readFile(fileOf('巡检', ['销量', 'other', 'profit', 'price', 'refund'], 2));
+  f.readers[0].onload();
+  assert.match(f.dialog.innerHTML, /匹配 4\/5 列/);
+  f.confirmImport();
+
+  const [saved] = f.getImportedPresets();
+  assert.deepEqual(Array.from(saved.columns), ['volume', 'other', 'profit', 'price', 'refund']);
+  const actual = f.resolvePreset(saved, f.draft.pvm);
+  assert.deepEqual([...actual.fixed], ['volume']);
+  assert.equal(f.isDraftPreset(actual, f.draft.pvm), true);
+  assert.match(f.S.strip.html, /缺 1 列已跳过/);
+  f.draft.pvm.tableFullColumn.push(col('other'));
+  assert.deepEqual([...f.resolvePreset(saved, f.draft.pvm).fixed], ['volume', 'other']);
+});
+
+test('loaded status compares the order and fixation of mandatory columns as well', () => {
+  const f = presetFixture([
+    col('asin', { alwaysShow: true, fixed: 'left' }),
+    col('quantity', { columnOrder: 1 }),
+    col('operation', { forceFixed: true, visible: false }),
+  ]);
+  const plan = f.resolvePreset({ columns: ['quantity'], fixedCount: 0 }, f.draft.pvm);
+  assert.equal(f.isDraftPreset(plan, f.draft.pvm), false);
+  f.applyToDraft(plan, f.draft);
+  assert.deepEqual(Array.from(plan.columns), ['operation', 'quantity', 'asin']);
+  assert.deepEqual([...plan.fixed], ['operation']);
+  assert.equal(f.isDraftPreset(plan, f.draft.pvm), true);
+  f.draft.pvm.tableFullColumn[0].columnOrder = -1;
+  assert.equal(f.isDraftPreset(plan, f.draft.pvm), false);
+});
+
+test('builtin preset loads exactly 44 columns with five fixed and preserves the system column', () => {
+  const f = presetFixture([]);
+  const [builtin] = f.BUILTIN;
+  const system = { visible: true, fixed: 'left' };
+  const pvm = f.draft.pvm;
+  pvm.tableFullColumn = [system, ...Array.from(builtin.columns, (id) => col(id)), col('other')];
+  f.draft.checkVm = { set visibleColumns(ids) { system.visible = ids.includes(system.property); } };
+  const result = f.applyToDraft(f.resolvePreset(builtin, pvm), f.draft);
+  assert.equal(result.after.columns.length, 44);
+  assert.deepEqual(Array.from(result.after.columns), Array.from(builtin.columns));
+  assert.deepEqual([...result.after.fixed], Array.from(builtin.columns.slice(0, 5)));
+  assert.equal(system.visible, true);
+});
+
+test('failed team cache write keeps the previous sync time and permits retry', async () => {
+  const cacheKey = 'lxpcp.remote.v1';
+  const timeKey = 'lxpcp.remote.at.v1';
+  const old = JSON.stringify([{ name: '旧清单', columns: ['quantity'] }]);
+  const f = presetFixture([], { [cacheKey]: old, [timeKey]: '1' }, async () => ({
+    ok: true,
+    json: async () => ({ presets: [{ name: '新清单', columns: ['profit'] }] }),
+  }));
+  f.rejectWritesTo(cacheKey);
+  await f.refreshRemotePresets(false);
+  assert.equal(f.storage.get(cacheKey), old);
+  assert.equal(f.storage.get(timeKey), '1');
+  assert.deepEqual(f.writes, [cacheKey]);
+
+  f.rejectWritesTo(null);
+  await f.refreshRemotePresets(false);
+  assert.equal(JSON.parse(f.storage.get(cacheKey))[0].name, '新清单');
+  assert.ok(Number(f.storage.get(timeKey)) > 1);
+  assert.deepEqual(f.writes, [cacheKey, cacheKey, timeKey]);
+});
+
 test('install links in both READMEs point at the published userscript', () => {
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
   assert.ok(readme.includes(rawUrl));

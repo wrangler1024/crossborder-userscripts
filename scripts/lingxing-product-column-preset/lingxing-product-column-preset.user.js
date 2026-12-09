@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星产品表现 列模板一键应用
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.4.1
+// @version      0.4.2
 // @description  列配置面板里加「团队模版」「导出配置」「导入配置文件」。选一套模版只改面板草稿，点原生「保存并应用」才生效，点「取消」可还原
 // @author       Jeff
 // @match        https://erp.lingxing.com/erp/productExpressionNew*
@@ -19,7 +19,7 @@
   'use strict';
 
   const LOG = '[列模板]';
-  const SCRIPT_VERSION = '0.4.1';
+  const SCRIPT_VERSION = '0.4.2';
 
   // 重复注入（升级、调试）时先卸掉上一个实例，避免出现两套按钮
   if (window.__lxpcp && typeof window.__lxpcp.dispose === 'function') window.__lxpcp.dispose();
@@ -29,7 +29,8 @@
     'https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-product-column-preset/presets.json';
   const LS_REMOTE = 'lxpcp.remote.v1';
   const LS_REMOTE_AT = 'lxpcp.remote.at.v1';
-  const LS_IMPORTED = 'lxpcp.imported.v1';
+  const LS_IMPORTED = 'lxpcp.imported.v2';
+  const LS_IMPORTED_LEGACY = 'lxpcp.imported.v1';
   const LS_MINE_LEGACY = 'lxpcp.mine.v1'; // 0.3.0 的「我的模板」，读出来并入「已导入」
   const REMOTE_TTL = 6 * 60 * 60 * 1000; // 6 小时
   const MATCH_MIN = 0.8; // 模版里的列在当前维度至少要匹配这么多，否则视为不适用
@@ -118,25 +119,23 @@
 
   // 导入的模版存在本机。0.3.0 的「我的模板」也读出来放进「已导入」，同名以新数据为准
   function getImportedPresets() {
-    const list = arr(readLS(LS_IMPORTED, [])).map((p) => normalizePreset(p, 'imported')).filter(Boolean);
+    const normalize = (list) => list.map((p) => normalizePreset(p, 'imported')).filter(Boolean);
+    const saved = readLS(LS_IMPORTED, null);
+    if (Array.isArray(saved)) return normalize(saved);
+
+    const list = normalize(arr(readLS(LS_IMPORTED_LEGACY, [])));
     const names = new Set(list.map((p) => p.name));
-    arr(readLS(LS_MINE_LEGACY, [])).forEach((raw) => {
-      const p = normalizePreset(raw, 'imported');
-      if (p && !names.has(p.name)) {
-        p.legacy = true;
-        list.push(p);
-      }
+    normalize(arr(readLS(LS_MINE_LEGACY, []))).forEach((p) => {
+      if (names.has(p.name)) return;
+      names.add(p.name);
+      list.push(p);
     });
     return list;
   }
 
   function saveImportedPresets(list) {
-    const ok = writeLS(LS_IMPORTED, list.filter((p) => !p.legacy));
-    const keep = new Set(list.filter((p) => p.legacy).map((p) => p.name));
-    const legacy = arr(readLS(LS_MINE_LEGACY, []));
-    const next = legacy.filter((raw) => raw && keep.has(raw.name));
-    if (next.length !== legacy.length) return writeLS(LS_MINE_LEGACY, next) && ok;
-    return ok;
+    // 首次改动时一次写入合并后的列表。旧键保留，写入失败仍可读取原来的模版。
+    return writeLS(LS_IMPORTED, list);
   }
 
   // 远端清单同步过就显示时间；没同步过（清单没发布、或访问不了 GitHub）就不显示，
@@ -171,7 +170,7 @@
       const data = await res.json();
       const list = Array.isArray(data) ? data : data && data.presets;
       if (!Array.isArray(list)) return;
-      writeLS(LS_REMOTE, list.map((p) => normalizePreset(p, 'remote')).filter(Boolean));
+      if (!writeLS(LS_REMOTE, list.map((p) => normalizePreset(p, 'remote')).filter(Boolean))) return;
       localStorage.setItem(LS_REMOTE_AT, String(Date.now()));
       renderTeam();
     } catch (e) {
@@ -359,51 +358,47 @@
   // 模版里的列 → 当前页面有的列（认列 id，也认列名），顺带算出匹配情况。
   // 同一列写了两遍（重复、或 id 和列名各写一次）只算一列
   function resolvePreset(preset, pvm) {
+    const all = pageColumns(pvm);
     const byProp = new Map();
     const byTitle = new Map();
-    pageColumns(pvm).forEach((c) => {
+    all.forEach((c) => {
       byProp.set(c.property, c);
       if (c.title) byTitle.set(String(c.title).trim(), c);
     });
-    const present = [];
+    const requested = [];
+    const matched = [];
+    const fixed = new Set();
     const seen = new Set();
-    preset.columns.forEach((p) => {
+    for (const p of preset.columns) {
       const c = byProp.get(p) || byTitle.get(String(p).trim());
-      const k = c ? '#' + c.property : '=' + p;
-      if (seen.has(k)) return;
-      seen.add(k);
-      if (c) present.push(c.property);
+      const id = c ? c.property : p;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      // 固定范围按文件原顺序划分，缺失列仍占其原来的位置。
+      if (c) {
+        matched.push(id);
+        if (requested.length < preset.fixedCount || c.forceFixed) fixed.add(id);
+      }
+      requested.push(id);
+    }
+    const visible = matched.slice();
+    all.forEach((c) => {
+      if (!isForced(c) || seen.has(c.property)) return;
+      visible.push(c.property);
+      if (c.forceFixed) fixed.add(c.property);
     });
-    const total = seen.size;
-    const fixedCount = Math.min(preset.fixedCount, present.length);
     return {
-      present,
-      total,
-      rate: total ? present.length / total : 0,
-      fixedCount,
-      // 前 fixedCount 个普通列。forceFixed 列始终固定，不占「前 N 列固定」的名额
-      head: present.filter((p) => !byProp.get(p).forceFixed).slice(0, fixedCount),
+      requested,
+      matched: matched.length,
+      rate: requested.length ? matched.length / requested.length : 0,
+      columns: visible.filter((id) => fixed.has(id)).concat(visible.filter((id) => !fixed.has(id))),
+      fixed,
     };
   }
 
   // 当前草稿是不是就是这套模版（可见列、固定列、顺序都一致）
   function isDraftPreset(r, pvm) {
-    if (r.rate < MATCH_MIN) return false;
-    const all = pageColumns(pvm);
-    const inPreset = new Set(r.present);
-    // 必选列不在模版里也一直显示，比较时排除
-    const forced = all.filter((c) => isForced(c) && !inPreset.has(c.property));
-    const vis = all.filter((c) => c.visible);
-    if (vis.length !== r.present.length + forced.length) return false;
-    const visSet = new Set(vis.map((c) => c.property));
-    if (r.present.some((p) => !visSet.has(p))) return false;
-    const fixed = vis.filter((c) => inPreset.has(c.property) && isFixed(c) && !c.forceFixed).map((c) => c.property);
-    if (fixed.length !== r.head.length || fixed.some((p) => !r.head.includes(p))) return false;
-    const order = displayOrder(vis)
-      .filter((c) => inPreset.has(c.property))
-      .map((c) => c.property);
-    const expect = r.head.concat(r.present.filter((p) => !r.head.includes(p)));
-    return order.length === expect.length && order.every((p, i) => p === expect[i]);
+    return r.rate >= MATCH_MIN && sigOf(snapshotCols(pvm.tableFullColumn)) === sigOf(r);
   }
 
   // ------------------------------------------------------------------
@@ -411,48 +406,27 @@
   // ------------------------------------------------------------------
   // 走的是原生「全选」用的那个勾选入口，勾选框、「已选」列表、变更提示都会跟着刷新。
   // 只动内存里的草稿，不发任何请求；要点原生的「保存并应用」才会保存，点「取消」全部还原。
-  function applyToDraft(preset, ctx) {
+  function applyToDraft(r, ctx) {
     const { pvm, checkVm } = ctx;
-    const r = resolvePreset(preset, pvm);
     const all = pageColumns(pvm);
-    const inPreset = new Set(r.present);
-    // 必选列不在模版里也保持显示
-    const forced = all.filter((c) => isForced(c) && !inPreset.has(c.property));
-    const show = r.present.concat(forced.map((c) => c.property));
     const before = snapshotCols(pvm.tableFullColumn);
 
     // 原生勾选入口会把没有列 id 的系统列（最左侧操作图标）一并标成隐藏，这里记下来待会还原
     const sysVisible = pvm.tableFullColumn.filter((c) => !c.property).map((c) => c.visible);
-    if (checkVm) checkVm.visibleColumns = show;
+    if (checkVm) checkVm.visibleColumns = r.columns.slice();
     let si = 0;
     pvm.tableFullColumn.forEach((c) => {
       if (!c.property) c.visible = sysVisible[si++];
     });
-    // 最终可见以模版为准
-    const showSet = new Set(show);
+    const rank = new Map(r.columns.map((id, i) => [id, i]));
+    let k = r.columns.length;
     all.forEach((c) => {
-      c.visible = showSet.has(c.property);
-    });
-
-    const fixedSet = new Set(r.head);
-    const rank = new Map(r.present.map((p, i) => [p, i]));
-    let k = show.length;
-    all.forEach((c) => {
-      if (rank.has(c.property)) {
-        c.fixed = fixedSet.has(c.property) || c.forceFixed ? 'left' : undefined;
-        c.columnOrder = rank.get(c.property);
-      } else if (showSet.has(c.property)) {
-        // 模版外的必选列：固定与否由 forceFixed 决定，排在模版列之后，每次载入落点都一样
-        c.fixed = c.forceFixed ? 'left' : undefined;
-        c.columnOrder = k++;
-      } else {
-        // 没选中的列排在后面，保持原有相对顺序
-        c.fixed = undefined;
-        c.columnOrder = k++;
-      }
+      c.visible = rank.has(c.property);
+      c.fixed = r.fixed.has(c.property) ? 'left' : undefined;
+      c.columnOrder = c.visible ? rank.get(c.property) : k++;
     });
     if (typeof pvm.emitCustomInfoChanged === 'function') pvm.emitCustomInfoChanged();
-    return { before, after: snapshotCols(pvm.tableFullColumn), missing: r.total - r.present.length };
+    return { before, after: snapshotCols(pvm.tableFullColumn), missing: r.requested.length - r.matched };
   }
 
   function diffText(before, after, missing) {
@@ -491,7 +465,7 @@
       S.strip = {
         type: 'err',
         html:
-          '「' + preset.name + '」不适用于当前维度：' + r.total + ' 列里只匹配到 ' + r.present.length + ' 列，没有载入',
+          '「' + preset.name + '」不适用于当前维度：' + r.requested.length + ' 列里只匹配到 ' + r.matched + ' 列，没有载入',
         act: '',
       };
       S.teamOpen = false;
@@ -499,7 +473,7 @@
       renderAll();
       return false;
     }
-    const res = applyToDraft(preset, ctx);
+    const res = applyToDraft(r, ctx);
     S.loaded = { id: preset.id, name: preset.name };
     S.manual = false;
     S.sig = sigOf(res.after);
@@ -566,7 +540,7 @@
     if (cur === sigOf(snapshotCols(ctx.pvm.deepColumns))) return;
     const hit = BUILTIN.concat(getRemotePresets(), getImportedPresets()).find((p) => {
       const r = resolvePreset(p, ctx.pvm);
-      return r.rate >= MATCH_MIN && isDraftPreset(r, ctx.pvm);
+      return isDraftPreset(r, ctx.pvm);
     });
     // 记下当前的草稿指纹，之后的手动调整才能被发现
     S.loaded = hit ? { id: hit.id, name: hit.name } : { id: '', name: '' };
@@ -636,8 +610,9 @@
       presets.push({
         name: p.name,
         fixedCount: p.fixedCount,
-        columns: mapped.present,
-        total: mapped.total,
+        columns: mapped.requested,
+        matched: mapped.matched,
+        rate: mapped.rate,
       });
     });
     if (!presets.length) return { error: '文件里的模版都缺少 columns 字段' };
@@ -667,10 +642,10 @@
     }
     const ok = [];
     const bad = [];
-    r.presets.forEach((p) => ((p.columns.length / p.total >= MATCH_MIN ? ok : bad).push(p)));
+    r.presets.forEach((p) => ((p.rate >= MATCH_MIN ? ok : bad).push(p)));
     if (!ok.length) {
       failPick(
-        '「' + bad[0].name + '」和当前维度的列对不上：' + bad[0].total + ' 列里只匹配到 ' + bad[0].columns.length + ' 列，不能导入'
+        '「' + bad[0].name + '」和当前维度的列对不上：' + bad[0].columns.length + ' 列里只匹配到 ' + bad[0].matched + ' 列，不能导入'
       );
       return;
     }
@@ -686,14 +661,26 @@
   }
 
   function readFile(file) {
-    if (!file || !S.dialog || S.dialog.type !== 'import') return;
+    const d = S.dialog;
+    if (!file || !d || d.type !== 'import') return;
+    d.reader = null;
     if (file.size > 2 * 1024 * 1024) {
       failPick('文件超过 2 MB，不是一份列配置');
       return;
     }
     const fr = new FileReader();
-    fr.onload = () => pickFile(file.name, String(fr.result));
-    fr.onerror = () => failPick('文件读取失败，请重新选择');
+    d.reader = fr;
+    d.file = null;
+    d.error = '';
+    d.notes = [];
+    renderDialog();
+    const finish = (fn) => {
+      if (S.dialog !== d || d.reader !== fr) return;
+      d.reader = null;
+      fn();
+    };
+    fr.onload = () => finish(() => pickFile(file.name, String(fr.result)));
+    fr.onerror = () => finish(() => failPick('文件读取失败，请重新选择'));
     fr.readAsText(file);
   }
 
@@ -710,12 +697,14 @@
       source: 'imported',
     }));
     const names = new Set(added.map((p) => p.name));
-    const stored = saveImportedPresets(getImportedPresets().filter((p) => !names.has(p.name)).concat(added));
-    const lost = stored ? '' : '浏览器存储不可用，导入的模版关掉面板后会丢失';
+    if (!saveImportedPresets(getImportedPresets().filter((p) => !names.has(p.name)).concat(added))) {
+      d.error = '浏览器存储不可用，导入失败。请检查可用空间后重试';
+      renderDialog();
+      return;
+    }
     S.dialog = null;
     if (added.length === 1) {
       loadPreset(added[0], true);
-      if (lost) toast(lost, 'err');
       return;
     }
     // 提示条还承担「未保存」提醒：面板里有没保存的草稿时保留原提示，导入结果用轻提示
@@ -725,7 +714,6 @@
     S.teamOpen = true;
     renderAll();
     if (keep) toast(msg);
-    if (lost) toast(lost, 'err');
   }
 
   // 导出的是面板里现在这套（含还没保存的调整）
@@ -829,19 +817,22 @@
   function tpRow(p, i, ctx) {
     let na = true;
     let cur = false;
-    let present = 0;
+    let matched = 0;
     let total = p.columns.length;
+    let visible = 0;
     let fixedCount = p.fixedCount;
     if (ctx) {
       const r = resolvePreset(p, ctx.pvm);
-      present = r.present.length;
-      fixedCount = r.fixedCount;
+      matched = r.matched;
+      total = r.requested.length;
+      visible = r.columns.length;
+      fixedCount = r.fixed.size;
       na = r.rate < MATCH_MIN;
-      cur = !na && isDraftPreset(r, ctx.pvm);
+      cur = isDraftPreset(r, ctx.pvm);
     }
     const meta = na
-      ? '不适用于当前维度 · ' + present + '/' + total + ' 列匹配'
-      : present + ' 列 · 前 ' + fixedCount + ' 列固定';
+      ? '不适用于当前维度 · ' + matched + '/' + total + ' 列匹配'
+      : visible + ' 列 · 前 ' + fixedCount + ' 列固定' + (matched < total ? ' · 缺 ' + (total - matched) + ' 列' : '');
     const act = cur ? I.check + '已载入' : na ? '不可用' : '载入';
     return (
       '<div class="lxpcp-tp-row' + (na ? ' lxpcp-na' : '') + '" data-i="' + i + '">' +
@@ -927,10 +918,12 @@
         '<div>选择同事发来的配置文件（.json），和「导出配置」生成的是同一种格式。</div>' +
         '<div class="lxpcp-dropzone"><span class="lxpcp-ic">' + I.up + '</span><div><b>点击选择文件</b>，或把 .json 拖到这里</div></div>' +
         '<input type="file" accept=".json,application/json">';
+      if (d.reader) body += '<div class="lxpcp-hint">正在读取配置文件…</div>';
       if (f) {
         body +=
           '<div class="lxpcp-prev lxpcp-ok"><span class="lxpcp-ic">' + I.check + '</span><span><b>' + esc(f.name) + '</b> · ' +
-          f.presets.length + ' 套模版：' + f.presets.map((p) => esc(p.name) + '（' + p.columns.length + ' 列）').join('、') +
+          f.presets.length + ' 套模版：' + f.presets.map((p) => esc(p.name) + '（' +
+            (p.matched === p.columns.length ? p.matched + ' 列' : '匹配 ' + p.matched + '/' + p.columns.length + ' 列') + '）').join('、') +
           '</span></div>' +
           '<div class="lxpcp-hint">' +
           (f.presets.length === 1 ? '点「导入」后直接载入到面板，之后记得点「保存并应用」' : '点「导入」后放进「团队模版」的「已导入」分组，再选一套载入') +
@@ -965,7 +958,7 @@
 
   function openImport() {
     S.teamOpen = false;
-    S.dialog = { type: 'import', file: null, error: '', notes: [] };
+    S.dialog = { type: 'import', reader: null, file: null, error: '', notes: [] };
     renderAll();
   }
 
