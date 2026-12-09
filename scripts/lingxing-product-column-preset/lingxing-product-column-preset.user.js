@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星产品表现 列模板一键应用
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.4.0
+// @version      0.4.1
 // @description  列配置面板里加「团队模版」「导出配置」「导入配置文件」。选一套模版只改面板草稿，点原生「保存并应用」才生效，点「取消」可还原
 // @author       Jeff
 // @match        https://erp.lingxing.com/erp/productExpressionNew*
@@ -19,7 +19,7 @@
   'use strict';
 
   const LOG = '[列模板]';
-  const SCRIPT_VERSION = '0.4.0';
+  const SCRIPT_VERSION = '0.4.1';
 
   // 重复注入（升级、调试）时先卸掉上一个实例，避免出现两套按钮
   if (window.__lxpcp && typeof window.__lxpcp.dispose === 'function') window.__lxpcp.dispose();
@@ -33,6 +33,8 @@
   const LS_MINE_LEGACY = 'lxpcp.mine.v1'; // 0.3.0 的「我的模板」，读出来并入「已导入」
   const REMOTE_TTL = 6 * 60 * 60 * 1000; // 6 小时
   const MATCH_MIN = 0.8; // 模版里的列在当前维度至少要匹配这么多，否则视为不适用
+  const FIXED_MAX = 7; // 最多固定这么多列
+  const PAGE_PATH = '/erp/productExpressionNew'; // 与 @match 一致；领星是单页应用，站内跳到别的页面后脚本还在运行
   const UNSAVED = '未保存，点「保存并应用」生效';
 
   // ------------------------------------------------------------------
@@ -80,26 +82,31 @@
   function writeLS(key, value) {
     try {
       localStorage.setItem(key, JSON.stringify(value));
+      return true;
     } catch (e) {
-      /* 存储满或无权限时静默降级 */
+      // 存储满或无权限：写入失败要让界面知道，不能提示「已导入」却没存上
+      console.warn(LOG, '本机存储写入失败', key, e);
+      return false;
     }
   }
 
   const arr = (v) => (Array.isArray(v) ? v : []);
 
-  // 统一清洗外部模版，脏数据进不来
+  const fixedCountOf = (raw) => {
+    const n = Math.floor(Number(raw.fixedCount != null ? raw.fixedCount : raw.fixed) || 0);
+    return Math.max(0, Math.min(n, FIXED_MAX));
+  };
+
+  // 统一清洗外部模版，脏数据进不来。重复的列只算一次，否则匹配率会被拉低
   function normalizePreset(raw, source) {
     if (!raw || typeof raw !== 'object') return null;
-    const columns = Array.isArray(raw.columns)
-      ? raw.columns.filter((c) => typeof c === 'string' && c)
-      : [];
+    const columns = Array.isArray(raw.columns) ? [...new Set(raw.columns.filter((c) => typeof c === 'string' && c))] : [];
     if (!columns.length) return null;
-    const fixedRaw = raw.fixedCount != null ? raw.fixedCount : raw.fixed;
     const name = String(raw.name || '未命名模版').slice(0, 40);
     return {
       id: String(raw.id || 'p-' + name),
       name,
-      fixedCount: Math.max(0, Math.min(Number(fixedRaw) || 0, 7)),
+      fixedCount: fixedCountOf(raw),
       columns,
       source: source || raw.source || 'remote',
     };
@@ -124,11 +131,12 @@
   }
 
   function saveImportedPresets(list) {
-    writeLS(LS_IMPORTED, list.filter((p) => !p.legacy));
+    const ok = writeLS(LS_IMPORTED, list.filter((p) => !p.legacy));
     const keep = new Set(list.filter((p) => p.legacy).map((p) => p.name));
     const legacy = arr(readLS(LS_MINE_LEGACY, []));
     const next = legacy.filter((raw) => raw && keep.has(raw.name));
-    if (next.length !== legacy.length) writeLS(LS_MINE_LEGACY, next);
+    if (next.length !== legacy.length) return writeLS(LS_MINE_LEGACY, next) && ok;
+    return ok;
   }
 
   // 远端清单同步过就显示时间；没同步过（清单没发布、或访问不了 GitHub）就不显示，
@@ -199,8 +207,10 @@
     '.lxpcp-tp-name{display:flex;align-items:center;gap:6px;line-height:18px;color:#33363C}',
     '.lxpcp-tp-meta{line-height:18px;color:#A6ABB4}',
     '.lxpcp-tp-act{flex:none;display:inline-flex;align-items:center;gap:2px;padding:4px 6px;color:#005BF5}',
-    '.lxpcp-tp-del{flex:none;display:none;padding:4px 2px 4px 6px;color:#A6ABB4;cursor:pointer}',
-    '.lxpcp-tp-row:hover .lxpcp-tp-del{display:inline-flex}',
+    // 删除图标平时占着位置、不显示，鼠标移上去才出现：「载入」不会因为悬停而移位
+    '.lxpcp-tp-del{flex:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;visibility:hidden;color:#A6ABB4;cursor:pointer}',
+    '.lxpcp-tp-row:hover .lxpcp-tp-del{visibility:visible}',
+    '.lxpcp-tp-row:hover .lxpcp-tp-del:hover{color:#B3261E}',
     '.lxpcp-tp-row.lxpcp-na{cursor:not-allowed}',
     '.lxpcp-tp-row.lxpcp-na .lxpcp-tp-name,.lxpcp-tp-row.lxpcp-na .lxpcp-tp-act{color:#A6ABB4}',
     '.lxpcp-tp-tag{padding:0 4px;border:1px solid #E6E8EB;border-radius:2px;font-size:12px;line-height:16px;color:#888C94}',
@@ -275,6 +285,7 @@
     dialog: null, // { type: 'import' | 'export', ... }
     strip: null, // { type, html, act }
     loaded: null, // { id, name } 最近一次载入的模版
+    loadedStrip: null, // 载入时（或打开抽屉发现未保存草稿时）的提示条，手动调整被改回去后还原
     manual: false, // 载入之后面板有没有被手动改过
     sig: '', // 载入后的草稿指纹，用来发现之后的手动调整
     rows: [], // 下拉里每一行对应的模版
@@ -322,6 +333,8 @@
   }
 
   const isFixed = (c) => c.fixed === 'left' || c.fixed === true;
+  // 必选列：alwaysShow 取消不了勾选（如「商品信息」）；forceFixed 还始终固定在最前
+  const isForced = (c) => !!(c.alwaysShow || c.forceFixed);
   const pageColumns = (pvm) => pvm.tableFullColumn.filter((c) => c.property);
 
   // 表格里的显示顺序：固定列在前，其余按 columnOrder
@@ -343,7 +356,8 @@
 
   const sigOf = (snap) => snap.columns.map((p) => (snap.fixed.has(p) ? p + '*' : p)).join('|');
 
-  // 模版里的列 → 当前页面有的列（认列 id，也认列名），顺带算出匹配情况
+  // 模版里的列 → 当前页面有的列（认列 id，也认列名），顺带算出匹配情况。
+  // 同一列写了两遍（重复、或 id 和列名各写一次）只算一列
   function resolvePreset(preset, pvm) {
     const byProp = new Map();
     const byTitle = new Map();
@@ -352,16 +366,23 @@
       if (c.title) byTitle.set(String(c.title).trim(), c);
     });
     const present = [];
+    const seen = new Set();
     preset.columns.forEach((p) => {
       const c = byProp.get(p) || byTitle.get(String(p).trim());
-      if (c && !present.includes(c.property)) present.push(c.property);
+      const k = c ? '#' + c.property : '=' + p;
+      if (seen.has(k)) return;
+      seen.add(k);
+      if (c) present.push(c.property);
     });
-    const total = preset.columns.length;
+    const total = seen.size;
+    const fixedCount = Math.min(preset.fixedCount, present.length);
     return {
       present,
       total,
       rate: total ? present.length / total : 0,
-      fixedCount: Math.min(preset.fixedCount, present.length),
+      fixedCount,
+      // 前 fixedCount 个普通列。forceFixed 列始终固定，不占「前 N 列固定」的名额
+      head: present.filter((p) => !byProp.get(p).forceFixed).slice(0, fixedCount),
     };
   }
 
@@ -370,19 +391,18 @@
     if (r.rate < MATCH_MIN) return false;
     const all = pageColumns(pvm);
     const inPreset = new Set(r.present);
-    // 必选列（商品信息）不在模版里也一直显示，比较时排除
-    const forced = all.filter((c) => (c.alwaysShow || c.forceFixed) && !inPreset.has(c.property));
+    // 必选列不在模版里也一直显示，比较时排除
+    const forced = all.filter((c) => isForced(c) && !inPreset.has(c.property));
     const vis = all.filter((c) => c.visible);
     if (vis.length !== r.present.length + forced.length) return false;
     const visSet = new Set(vis.map((c) => c.property));
     if (r.present.some((p) => !visSet.has(p))) return false;
-    const head = r.present.slice(0, r.fixedCount);
-    const fixed = vis.filter((c) => inPreset.has(c.property) && isFixed(c)).map((c) => c.property);
-    if (fixed.length !== head.length || fixed.some((p) => !head.includes(p))) return false;
+    const fixed = vis.filter((c) => inPreset.has(c.property) && isFixed(c) && !c.forceFixed).map((c) => c.property);
+    if (fixed.length !== r.head.length || fixed.some((p) => !r.head.includes(p))) return false;
     const order = displayOrder(vis)
       .filter((c) => inPreset.has(c.property))
       .map((c) => c.property);
-    const expect = head.concat(r.present.slice(r.fixedCount));
+    const expect = r.head.concat(r.present.filter((p) => !r.head.includes(p)));
     return order.length === expect.length && order.every((p, i) => p === expect[i]);
   }
 
@@ -397,7 +417,7 @@
     const all = pageColumns(pvm);
     const inPreset = new Set(r.present);
     // 必选列不在模版里也保持显示
-    const forced = all.filter((c) => (c.alwaysShow || c.forceFixed) && !inPreset.has(c.property));
+    const forced = all.filter((c) => isForced(c) && !inPreset.has(c.property));
     const show = r.present.concat(forced.map((c) => c.property));
     const before = snapshotCols(pvm.tableFullColumn);
 
@@ -414,20 +434,24 @@
       c.visible = showSet.has(c.property);
     });
 
-    const fixedSet = new Set(r.present.slice(0, r.fixedCount));
+    const fixedSet = new Set(r.head);
     const rank = new Map(r.present.map((p, i) => [p, i]));
-    let k = r.present.length;
+    let k = show.length;
     all.forEach((c) => {
       if (rank.has(c.property)) {
-        c.fixed = fixedSet.has(c.property) ? 'left' : undefined;
+        c.fixed = fixedSet.has(c.property) || c.forceFixed ? 'left' : undefined;
         c.columnOrder = rank.get(c.property);
-      } else if (!showSet.has(c.property)) {
+      } else if (showSet.has(c.property)) {
+        // 模版外的必选列：固定与否由 forceFixed 决定，排在模版列之后，每次载入落点都一样
+        c.fixed = c.forceFixed ? 'left' : undefined;
+        c.columnOrder = k++;
+      } else {
         // 没选中的列排在后面，保持原有相对顺序
         c.fixed = undefined;
         c.columnOrder = k++;
       }
     });
-    pvm.emitCustomInfoChanged();
+    if (typeof pvm.emitCustomInfoChanged === 'function') pvm.emitCustomInfoChanged();
     return { before, after: snapshotCols(pvm.tableFullColumn), missing: r.total - r.present.length };
   }
 
@@ -463,9 +487,7 @@
     }
     const r = resolvePreset(preset, ctx.pvm);
     if (r.rate < MATCH_MIN) {
-      S.loaded = null;
-      S.manual = false;
-      S.sig = '';
+      clearLoaded();
       S.strip = {
         type: 'err',
         html:
@@ -486,29 +508,51 @@
       html: (justImported ? '已导入并载入「' : '已载入「') + preset.name + '」：' + diffText(res.before, res.after, res.missing),
       act: UNSAVED,
     };
+    S.loadedStrip = S.strip;
     S.teamOpen = false;
     S.dialog = null;
     renderAll();
     return true;
   }
 
+  function clearLoaded() {
+    S.loaded = null;
+    S.loadedStrip = null;
+    S.manual = false;
+    S.sig = '';
+  }
+
   // 草稿和载入时不一致了：要么被手动改过，要么被原生操作重置（切换模版、面板重新读取）
   function detectDraftChange() {
-    if (!S.loaded || S.manual || !S.sig) return;
+    if (!S.loaded || !S.sig) return;
     const ctx = getContext();
     if (!ctx) return;
     const cur = sigOf(snapshotCols(ctx.pvm.tableFullColumn));
-    if (cur === S.sig) return;
+    if (cur === S.sig) {
+      // 手动改回了载入时的样子，提示条换回载入时的内容
+      if (S.manual) {
+        S.manual = false;
+        S.strip = S.loadedStrip;
+        renderStrip();
+        if (S.teamOpen) renderTeam();
+      }
+      return;
+    }
     const deep = ctx.pvm.deepColumns;
     if (Array.isArray(deep) && cur === sigOf(snapshotCols(deep))) {
-      S.loaded = null;
-      S.sig = '';
+      // 和已保存的一致：原生操作把面板重置了，或者草稿已经保存
+      clearLoaded();
       S.strip = null;
       renderAll();
       return;
     }
+    if (S.manual) return;
     S.manual = true;
-    S.strip = { type: 'ok', html: '已载入「' + S.loaded.name + '」，之后有手动调整', act: UNSAVED };
+    S.strip = {
+      type: 'ok',
+      html: S.loaded.name ? '已载入「' + S.loaded.name + '」，之后有手动调整' : '面板里有还没保存的调整',
+      act: UNSAVED,
+    };
     renderStrip();
     if (S.teamOpen) renderTeam();
   }
@@ -524,9 +568,13 @@
       const r = resolvePreset(p, ctx.pvm);
       return r.rate >= MATCH_MIN && isDraftPreset(r, ctx.pvm);
     });
-    S.strip = hit
+    // 记下当前的草稿指纹，之后的手动调整才能被发现
+    S.loaded = hit ? { id: hit.id, name: hit.name } : { id: '', name: '' };
+    S.sig = cur;
+    S.loadedStrip = hit
       ? { type: 'ok', html: '面板里现在是「' + hit.name + '」', act: UNSAVED }
       : { type: 'ok', html: '面板里有还没保存的调整', act: UNSAVED };
+    S.strip = S.loadedStrip;
   }
 
   // ------------------------------------------------------------------
@@ -582,15 +630,14 @@
     const presets = [];
     list.forEach((raw) => {
       if (!raw || typeof raw !== 'object' || !Array.isArray(raw.columns)) return;
-      const cols = raw.columns.filter((c) => typeof c === 'string' && c);
-      if (!cols.length) return;
-      const mapped = resolvePreset({ columns: cols, fixedCount: 0 }, ctx.pvm);
-      const fixedRaw = raw.fixedCount != null ? raw.fixedCount : raw.fixed;
+      const p = normalizePreset(raw, 'imported');
+      if (!p) return;
+      const mapped = resolvePreset(p, ctx.pvm);
       presets.push({
-        name: String(raw.name || '未命名模版').slice(0, 40),
-        fixedCount: Math.max(0, Math.min(Number(fixedRaw) || 0, 7)),
+        name: p.name,
+        fixedCount: p.fixedCount,
         columns: mapped.present,
-        total: cols.length,
+        total: mapped.total,
       });
     });
     if (!presets.length) return { error: '文件里的模版都缺少 columns 字段' };
@@ -663,18 +710,22 @@
       source: 'imported',
     }));
     const names = new Set(added.map((p) => p.name));
-    saveImportedPresets(getImportedPresets().filter((p) => !names.has(p.name)).concat(added));
+    const stored = saveImportedPresets(getImportedPresets().filter((p) => !names.has(p.name)).concat(added));
+    const lost = stored ? '' : '浏览器存储不可用，导入的模版关掉面板后会丢失';
     S.dialog = null;
     if (added.length === 1) {
       loadPreset(added[0], true);
+      if (lost) toast(lost, 'err');
       return;
     }
-    S.loaded = null;
-    S.manual = false;
-    S.sig = '';
-    S.strip = { type: 'ok', html: '已导入 ' + added.length + ' 套模版，在「团队模版」里选一套载入', act: '' };
+    // 提示条还承担「未保存」提醒：面板里有没保存的草稿时保留原提示，导入结果用轻提示
+    const msg = '已导入 ' + added.length + ' 套模版，在「团队模版」里选一套载入';
+    const keep = !!S.strip && S.strip.act === UNSAVED;
+    if (!keep) S.strip = { type: 'ok', html: msg, act: '' };
     S.teamOpen = true;
     renderAll();
+    if (keep) toast(msg);
+    if (lost) toast(lost, 'err');
   }
 
   // 导出的是面板里现在这套（含还没保存的调整）
@@ -699,7 +750,7 @@
     toast('已导出 ' + file + '，发给同事即可');
   }
 
-  // 复制成可直接贴进 presets.json 的结构，交给维护者就能变成团队模版
+  // 复制成模版数组的格式，把里面的对象贴进 presets.json 的 presets 数组，维护者就能把它变成团队模版
   function copyCurrentJson() {
     const ctx = getContext();
     if (!ctx) {
@@ -725,7 +776,7 @@
       null,
       2
     );
-    const done = () => toast('已复制当前模版 JSON，可以贴进 presets.json');
+    const done = () => toast('已复制，把数组里的对象贴进 presets.json 的 presets');
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done, () => window.prompt('复制下面内容：', text));
     } else {
@@ -734,7 +785,11 @@
   }
 
   function deleteImported(preset) {
-    saveImportedPresets(getImportedPresets().filter((p) => p.id !== preset.id));
+    if (saveImportedPresets(getImportedPresets().filter((p) => p.id !== preset.id))) {
+      toast('已删除「' + preset.name + '」');
+    } else {
+      toast('删除失败，浏览器存储不可用', 'err');
+    }
     renderTeam();
   }
 
@@ -794,7 +849,10 @@
       (p.source === 'imported' ? '<span class="lxpcp-tp-tag">导入</span>' : '') +
       '</div><div class="lxpcp-tp-meta">' + meta + '</div></div>' +
       '<span class="lxpcp-tp-act">' + act + '</span>' +
-      (p.source === 'imported' ? '<span class="lxpcp-tp-del" data-del title="删除这套模版">' + I.trash + '</span>' : '') +
+      // 右侧删除位每行都留着，各行的「载入」上下对齐；只有导入的模版有删除图标
+      '<span class="lxpcp-tp-del"' +
+      (p.source === 'imported' ? ' data-del title="删除这套模版">' + I.trash : '>') +
+      '</span>' +
       '</div>'
     );
   }
@@ -1074,9 +1132,7 @@
   }
 
   function resetState() {
-    S.loaded = null;
-    S.manual = false;
-    S.sig = '';
+    clearLoaded();
     S.strip = null;
     S.teamOpen = false;
     S.dialog = null;
@@ -1085,7 +1141,8 @@
   // 轮询：等表格组件出现、抽屉打开时挂载、抽屉关上时清状态、发现手动调整
   function tick() {
     if (S.disposed) return;
-    const host = findHost();
+    // 领星是单页应用，站内跳到别的页面脚本还在运行：别的页面的列设置不去碰
+    const host = location.pathname.indexOf(PAGE_PATH) === 0 ? findHost() : null;
     if (host !== S.host) {
       unmount();
       resetState();
@@ -1108,7 +1165,10 @@
       }
       return;
     }
+    const prevTeam = S.els.team;
     if (!ensureMounted(host)) return;
+    // 面板被整体重绘时按钮是重新挂的，提示条、下拉的显示状态要补回来
+    if (S.els.team !== prevTeam) renderAll();
     if (!S.drawerOpen) {
       // 每次打开抽屉，插件的状态都从头开始；面板里若有没保存的草稿，重新提醒
       S.drawerOpen = true;
@@ -1252,7 +1312,15 @@
       else setTeamOpen(false);
       return;
     }
-    if (e.key === 'Enter' && dialogOpen && e.target instanceof HTMLInputElement && e.target.classList.contains('lxpcp-inp')) {
+    // 输入法还没上屏时的回车（中文输入打字、按回车确认拼音）不算确认导出
+    if (
+      e.key === 'Enter' &&
+      !e.isComposing &&
+      e.keyCode !== 229 &&
+      dialogOpen &&
+      e.target instanceof HTMLInputElement &&
+      e.target.classList.contains('lxpcp-inp')
+    ) {
       e.preventDefault();
       confirmExport();
     }
