@@ -990,6 +990,22 @@ test('after a preset is saved, opening the panel again does not report an unsave
   ['flag-stays-lit', 'old', 'lit'].forEach(run);
 });
 
+test('showing a hidden fixed column and unfixing it counts as a change', () => {
+  // 领星里取消勾选不会清掉固定标记：已保存的配置里有「隐藏但还标着固定」的列。
+  // 它和「显示、不固定」不能记成同一个样子，否则残留草稿把它显示出来时发现不了
+  const f = presetFixture([col('a'), col('b', { visible: false, fixed: 'left' })]);
+  f.draft.pvm.deepColumns = [col('a'), col('b', { visible: false, fixed: 'left' })];
+  f.S.fresh = true;
+  f.onDrawerOpen();
+  assert.equal(f.S.strip, null);
+  closeDrawer(f);
+  f.draft.pvm.tableFullColumn[1].visible = true;
+  f.draft.pvm.tableFullColumn[1].fixed = undefined;
+  nativeHeader(f).changed = true;
+  f.onDrawerOpen();
+  assert.match(f.S.strip.html, /还没保存的调整/);
+});
+
 test('the unsaved check waits until the panel has finished loading', () => {
   const f = presetFixture([col('a'), col('b')]);
   const native = nativeHeader(f);

@@ -754,11 +754,12 @@
     return !!(mark && /变更/.test(mark.textContent || ''));
   }
 
-  // 一组列里每列的显示、固定：列 id 后面 1 显示、2 显示且固定、0 隐藏
+  // 一组列里每列的显示、固定：列 id 后面 2 显示、3 显示且固定、0 隐藏、1 隐藏但还标着固定（领星里取消勾选不会清掉固定标记）。
+  // 显示和不显示不能记成同一个数，否则「把一个隐藏的固定列显示出来并取消固定」会被当成没变
   function flagsSig(cols) {
     const m = new Map();
     for (const c of cols || []) {
-      if (c.property) m.set(c.property, (c.visible !== false ? 1 : 0) + (isFixed(c) ? 1 : 0));
+      if (c.property) m.set(c.property, (c.visible !== false ? 2 : 0) + (isFixed(c) ? 1 : 0));
     }
     return Array.from(m)
       .sort((x, y) => (x[0] < y[0] ? -1 : 1))
