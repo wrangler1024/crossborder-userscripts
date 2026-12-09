@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星产品表现 列模板一键应用
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.4.3
+// @version      0.4.4
 // @description  列配置面板里加「团队模版」「导出配置」「导入配置文件」。选一套模版只改面板草稿，点原生「保存并应用」才生效，点「取消」可还原
 // @author       Jeff
 // @match        https://erp.lingxing.com/erp/productExpressionNew*
@@ -19,7 +19,7 @@
   'use strict';
 
   const LOG = '[列模板]';
-  const SCRIPT_VERSION = '0.4.3';
+  const SCRIPT_VERSION = '0.4.4';
 
   // 重复注入（升级、调试）时先卸掉上一个实例，避免出现两套按钮
   if (window.__lxpcp && typeof window.__lxpcp.dispose === 'function') window.__lxpcp.dispose();
@@ -699,8 +699,29 @@
   function confirmImport() {
     const d = S.dialog;
     if (!d || d.type !== 'import' || !d.file) return;
+    const ctx = getContext();
+    if (!ctx || ctx.pvm.loading) {
+      d.error = '列配置面板还没准备好，请稍后再试';
+      renderDialog();
+      return;
+    }
+    // 预览和确认之间面板可能刷新列定义。按当前列复核后，才允许写入本机。
+    const ready = [];
+    const rejected = [];
+    for (const p of d.file.presets) {
+      const issue = presetIssue(resolvePreset(p, ctx.pvm));
+      if (issue) rejected.push('「' + p.name + '」' + issue);
+      else ready.push(p);
+    }
+    if (!ready.length) {
+      failPick('当前列配置已变化，不能导入：' + rejected[0]);
+      return;
+    }
+    const skipped = rejected.length
+      ? '已跳过 ' + rejected.length + ' 套不可用模版：' + rejected[0]
+      : '';
     const now = Date.now();
-    const added = d.file.presets.map((p, i) => ({
+    const added = ready.map((p, i) => ({
       id: 'imp-' + now + '-' + i,
       name: p.name,
       fixedCount: p.fixedCount,
@@ -714,12 +735,12 @@
       return;
     }
     S.dialog = null;
-    if (added.length === 1) {
+    if (d.file.presets.length === 1) {
       loadPreset(added[0], true);
       return;
     }
     // 提示条还承担「未保存」提醒：面板里有没保存的草稿时保留原提示，导入结果用轻提示
-    const msg = '已导入 ' + added.length + ' 套模版，在「团队模版」里选一套载入';
+    const msg = '已导入 ' + added.length + ' 套模版，在「团队模版」里选一套载入' + (skipped ? ' · ' + skipped : '');
     const keep = !!S.strip && S.strip.act === UNSAVED;
     if (!keep) S.strip = { type: 'ok', html: msg, act: '' };
     S.teamOpen = true;

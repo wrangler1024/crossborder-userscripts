@@ -317,6 +317,44 @@ test('import and team presets reject eight effective fixed columns without chang
   assert.equal(f.draft.pvm.tableFullColumn.find((c) => c.property === 'forced').fixed, 'left');
 });
 
+test('confirmation rechecks the fixed limit before replacing the previous preset', () => {
+  const columns = Array.from({length: 7}, (_, i) => 'col' + i);
+  const previous = JSON.stringify([{name: '原模版', columns: ['col0']}]);
+  const f = presetFixture(columns.map((id) => col(id)), {'lxpcp.mine.v1': previous});
+  f.openImport();
+  f.readFile(fileOf('原模版', columns, 7));
+  f.readers[0].onload();
+  assert.match(f.dialog.innerHTML, /原模版.json/);
+  f.draft.pvm.tableFullColumn.push(col('forced', {forceFixed: true, fixed: 'left'}));
+  f.confirmImport();
+  assert.match(f.dialog.innerHTML, /超过 7 列上限/);
+  assert.match(f.dialog.innerHTML, /data-dlg-ok disabled/);
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.getImportedPresets()[0].columns.length, 1);
+});
+
+test('confirmation imports only still-valid presets from a multi-preset file', () => {
+  const f = presetFixture([col('volume'), col('profit')], {
+    'lxpcp.mine.v1': JSON.stringify([{name: '利润', columns: ['profit']}]),
+  });
+  const text = JSON.stringify([
+    {name: '利润', columns: ['volume', 'profit']},
+    {name: '销量', columns: ['volume']},
+  ]);
+  f.openImport();
+  f.readFile({name: '两套.json', text, size: Buffer.byteLength(text)});
+  f.readers[0].onload();
+  assert.match(f.dialog.innerHTML, /2 套模版/);
+  f.draft.pvm.tableFullColumn.pop();
+  f.confirmImport();
+  assert.match(f.S.strip.html, /已导入 1 套模版/);
+  assert.match(f.S.strip.html, /已跳过 1 套不可用模版/);
+  assert.deepEqual(Array.from(f.getImportedPresets(), (p) => [p.name, ...p.columns]), [
+    ['利润', 'profit'], ['销量', 'volume'],
+  ]);
+  assert.equal(f.S.loaded, null);
+});
+
 test('builtin preset loads exactly 44 columns with five fixed and preserves the system column', () => {
   const f = presetFixture([]);
   const [builtin] = f.BUILTIN;
