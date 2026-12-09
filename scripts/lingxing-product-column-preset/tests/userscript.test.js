@@ -179,7 +179,7 @@ function presetFixture(columns, seed = {}, fetch) {
   const draft = { host: { customColumnKey: 'asin' }, panel: { __vue__: pvm }, pvm };
   vm.createContext(context);
   vm.runInContext(user.replace(/\}\)\(\);\s*$/, `
-    window.fixture = { S, BUILTIN, openImport, closeDialog, readFile, confirmImport,
+    window.fixture = { S, BUILTIN, openImport, closeDialog, readFile, confirmImport, loadPreset, tpRow,
       deleteImported, getImportedPresets, resolvePreset, isDraftPreset, applyToDraft, refreshRemotePresets };
   })();`), context);
   const api = window.fixture;
@@ -291,6 +291,30 @@ test('loaded status compares the order and fixation of mandatory columns as well
   assert.equal(f.isDraftPreset(plan, f.draft.pvm), true);
   f.draft.pvm.tableFullColumn[0].columnOrder = -1;
   assert.equal(f.isDraftPreset(plan, f.draft.pvm), false);
+});
+
+test('import and team presets reject eight effective fixed columns without changing the draft', () => {
+  const columns = Array.from({length: 7}, (_, i) => 'col' + i);
+  const f = presetFixture([...columns.map((id) => col(id)), col('forced', {forceFixed: true, fixed: 'left'})]);
+  const source = {name: '七列固定', columns, fixedCount: 7};
+  const before = JSON.stringify(f.draft.pvm.tableFullColumn);
+  const plan = f.resolvePreset(source, f.draft.pvm);
+  assert.equal(plan.fixed.size, 8);
+  assert.match(f.tpRow(source, 0, f.draft), /超过 7 列上限.*不可用/);
+  assert.equal(f.loadPreset(source), false);
+  assert.match(f.S.strip.html, /超过 7 列上限/);
+
+  f.openImport();
+  f.readFile(fileOf(source.name, columns, 7));
+  f.readers[0].onload();
+  assert.match(f.dialog.innerHTML, /超过 7 列上限/);
+  assert.match(f.dialog.innerHTML, /data-dlg-ok disabled/);
+  assert.equal(f.writes.length, 0);
+  assert.equal(JSON.stringify(f.draft.pvm.tableFullColumn), before);
+
+  assert.equal(f.loadPreset({ ...source, fixedCount: 6 }), true);
+  assert.equal(f.draft.pvm.tableFullColumn.filter((c) => c.fixed === 'left').length, 7);
+  assert.equal(f.draft.pvm.tableFullColumn.find((c) => c.property === 'forced').fixed, 'left');
 });
 
 test('builtin preset loads exactly 44 columns with five fixed and preserves the system column', () => {

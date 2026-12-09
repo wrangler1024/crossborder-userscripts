@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星产品表现 列模板一键应用
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.4.2
+// @version      0.4.3
 // @description  列配置面板里加「团队模版」「导出配置」「导入配置文件」。选一套模版只改面板草稿，点原生「保存并应用」才生效，点「取消」可还原
 // @author       Jeff
 // @match        https://erp.lingxing.com/erp/productExpressionNew*
@@ -19,7 +19,7 @@
   'use strict';
 
   const LOG = '[列模板]';
-  const SCRIPT_VERSION = '0.4.2';
+  const SCRIPT_VERSION = '0.4.3';
 
   // 重复注入（升级、调试）时先卸掉上一个实例，避免出现两套按钮
   if (window.__lxpcp && typeof window.__lxpcp.dispose === 'function') window.__lxpcp.dispose();
@@ -398,7 +398,17 @@
 
   // 当前草稿是不是就是这套模版（可见列、固定列、顺序都一致）
   function isDraftPreset(r, pvm) {
-    return r.rate >= MATCH_MIN && sigOf(snapshotCols(pvm.tableFullColumn)) === sigOf(r);
+    return !presetIssue(r) && sigOf(snapshotCols(pvm.tableFullColumn)) === sigOf(r);
+  }
+
+  function presetIssue(r) {
+    if (r.rate < MATCH_MIN) {
+      return '不适用于当前维度 · ' + r.matched + '/' + r.requested.length + ' 列匹配';
+    }
+    if (r.fixed.size > FIXED_MAX) {
+      return '需要固定 ' + r.fixed.size + ' 列，超过 ' + FIXED_MAX + ' 列上限';
+    }
+    return '';
   }
 
   // ------------------------------------------------------------------
@@ -460,12 +470,12 @@
       return false;
     }
     const r = resolvePreset(preset, ctx.pvm);
-    if (r.rate < MATCH_MIN) {
+    const issue = presetIssue(r);
+    if (issue) {
       clearLoaded();
       S.strip = {
         type: 'err',
-        html:
-          '「' + preset.name + '」不适用于当前维度：' + r.requested.length + ' 列里只匹配到 ' + r.matched + ' 列，没有载入',
+        html: '「' + preset.name + '」' + issue + '，没有载入',
         act: '',
       };
       S.teamOpen = false;
@@ -612,7 +622,7 @@
         fixedCount: p.fixedCount,
         columns: mapped.requested,
         matched: mapped.matched,
-        rate: mapped.rate,
+        issue: presetIssue(mapped),
       });
     });
     if (!presets.length) return { error: '文件里的模版都缺少 columns 字段' };
@@ -642,10 +652,10 @@
     }
     const ok = [];
     const bad = [];
-    r.presets.forEach((p) => ((p.rate >= MATCH_MIN ? ok : bad).push(p)));
+    r.presets.forEach((p) => ((p.issue ? bad : ok).push(p)));
     if (!ok.length) {
       failPick(
-        '「' + bad[0].name + '」和当前维度的列对不上：' + bad[0].columns.length + ' 列里只匹配到 ' + bad[0].matched + ' 列，不能导入'
+        '「' + bad[0].name + '」' + bad[0].issue + '，不能导入'
       );
       return;
     }
@@ -656,7 +666,8 @@
     if (r.fromKey && ctx.host.customColumnKey && r.fromKey !== ctx.host.customColumnKey) {
       d.notes.push('这份配置来自别的页面或维度');
     }
-    if (bad.length) d.notes.push('已跳过 ' + bad.length + ' 套和当前维度对不上的模版');
+    if (bad.length) d.notes.push('已跳过 ' + bad.length + ' 套不可用模版：' +
+      bad.map((p) => '「' + p.name + '」' + p.issue).join('；'));
     renderDialog();
   }
 
@@ -815,7 +826,7 @@
   }
 
   function tpRow(p, i, ctx) {
-    let na = true;
+    let issue = '面板还没准备好';
     let cur = false;
     let matched = 0;
     let total = p.columns.length;
@@ -827,15 +838,15 @@
       total = r.requested.length;
       visible = r.columns.length;
       fixedCount = r.fixed.size;
-      na = r.rate < MATCH_MIN;
+      issue = presetIssue(r);
       cur = isDraftPreset(r, ctx.pvm);
     }
-    const meta = na
-      ? '不适用于当前维度 · ' + matched + '/' + total + ' 列匹配'
+    const meta = issue
+      ? issue
       : visible + ' 列 · 前 ' + fixedCount + ' 列固定' + (matched < total ? ' · 缺 ' + (total - matched) + ' 列' : '');
-    const act = cur ? I.check + '已载入' : na ? '不可用' : '载入';
+    const act = cur ? I.check + '已载入' : issue ? '不可用' : '载入';
     return (
-      '<div class="lxpcp-tp-row' + (na ? ' lxpcp-na' : '') + '" data-i="' + i + '">' +
+      '<div class="lxpcp-tp-row' + (issue ? ' lxpcp-na' : '') + '" data-i="' + i + '">' +
       '<div class="lxpcp-tp-main"><div class="lxpcp-tp-name">' + esc(p.name) +
       (p.source === 'imported' ? '<span class="lxpcp-tp-tag">导入</span>' : '') +
       '</div><div class="lxpcp-tp-meta">' + meta + '</div></div>' +
