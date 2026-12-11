@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         领星 ERP Listing 开售时间回填助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.1.0
-// @description  按「FBA 可售库存首次由 0 转为大于 0」口径，支持已勾选/当前页/当前筛选全部页/指定整店/指定 MSKU 批量查询库存分类账候选与收货凭证，核对后生成领星原生「导入本地信息（V357）」Excel，只补空值、不自动写入
+// @version      0.2.0
+// @description  按「FBA 可售库存首次由 0 转为大于 0」口径，支持已勾选/当前页/当前筛选全部页/指定整店/指定 MSKU 批量查询库存分类账候选与收货凭证，二次确认后可一键直接回填领星开售时间，也支持导出领星 V357 导入表（只补空值、不改首单与备注）
 // @author       Jeff
 // @match        https://erp.lingxing.com/erp/*
 // @run-at       document-idle
@@ -19,8 +19,9 @@
   'use strict';
 
   const LOG = '[开售时间回填]';
-  const SCRIPT_VERSION = '0.1.0';
+  const SCRIPT_VERSION = '0.2.0';
   const MAX_IMPORT_ROWS = 5000;
+  const WRITE_BATCH_SIZE = 50;
   const LISTING_PAGE_SIZE = 200;
   const DEFAULT_LOOKBACK_DAYS = 180;
   const MAX_LOOKBACK_DAYS = 365;
@@ -328,6 +329,70 @@
     return chunks;
   }
 
+  /**
+   * 规划「一键回填」直写批次（对应 /listing-api/api/product/editOnSaleTimeAndRemark）：
+   * - 按 (sid, msku) 去重
+   * - 默认拦截已有 current_on_sale_time 的行（除非显式 allowOverwrite: true）
+   * - 按目标日期 YYYY-MM-DD 分组，每组按 batchSize（默认 50）分批
+   * - 请求体严格只含 { on_sale_time, sid_msku: [{ store_id, msku }] }，绝不携带 first_order_time / remark
+   */
+  function planDirectWriteBatches(rows, options = {}) {
+    const batchSize = Math.max(1, Number(options.batchSize || WRITE_BATCH_SIZE));
+    const allowOverwrite = !!options.allowOverwrite;
+    const byDate = new Map();
+    const seen = new Set();
+    const skippedDuplicates = [];
+    const skippedNonBlank = [];
+    const invalidRows = [];
+
+    for (const r of rows || []) {
+      const storeId = Number(r.sid || r.store_id || 0);
+      const msku = String(r.msku || '').trim();
+      const dateYMD = normalizeYMD(r.on_sale_date || r.edited_date || r.candidate_date, '-');
+      const existing = normalizeYMD(r.current_on_sale_time || r.on_sale_time, '-');
+      if (!storeId || !msku || !dateYMD) {
+        invalidRows.push(r);
+        continue;
+      }
+      if (existing && !allowOverwrite) {
+        skippedNonBlank.push(r);
+        continue;
+      }
+      const key = `${storeId}\u0000${msku}`;
+      if (seen.has(key)) {
+        skippedDuplicates.push(r);
+        continue;
+      }
+      seen.add(key);
+      if (!byDate.has(dateYMD)) byDate.set(dateYMD, []);
+      byDate.get(dateYMD).push({ store_id: storeId, msku });
+    }
+
+    const dates = [...byDate.keys()].sort();
+    const batches = [];
+    let totalItems = 0;
+    for (const dateYMD of dates) {
+      const pairs = byDate.get(dateYMD);
+      for (let i = 0; i < pairs.length; i += batchSize) {
+        const chunk = pairs.slice(i, i + batchSize);
+        totalItems += chunk.length;
+        batches.push({
+          on_sale_time: dateYMD,
+          sid_msku: chunk,
+        });
+      }
+    }
+
+    return {
+      batches,
+      totalItems,
+      distinctDates: dates,
+      skippedDuplicates,
+      skippedNonBlank,
+      invalidRows,
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // 零依赖纯 JS XLSX 生成器（OOXML + 无压缩 ZIP STORE + CRC32）
   // ---------------------------------------------------------------------------
@@ -628,6 +693,7 @@
   const Core = {
     SCRIPT_VERSION,
     MAX_IMPORT_ROWS,
+    WRITE_BATCH_SIZE,
     LISTING_PAGE_SIZE,
     LEDGER_BATCH_SIZE,
     LEDGER_MAX_SPAN_DAYS,
@@ -643,6 +709,7 @@
     normalizeLocationCode,
     computeAutoStartDate,
     planLedgerBatches,
+    planDirectWriteBatches,
     dedupeListingsBySidMsku,
     evaluateListingCandidate,
     splitExportBatches,
@@ -694,6 +761,9 @@
     results: [],
     lastQueryMeta: null,
     lastExportInfo: null,
+    confirmWritePlan: null,   // 二次确认待执行直写计划
+    writing: false,
+    lastWriteInfo: null,
     errorText: '',
   };
 
@@ -1084,6 +1154,8 @@
     state.cancelRequested = false;
     state.errorText = '';
     state.lastExportInfo = null;
+    state.confirmWritePlan = null;
+    state.lastWriteInfo = null;
     state.progressPct = 5;
     state.progressText = '正在读取店铺与站点映射…';
     state.previewPage = 1;
@@ -1320,6 +1392,153 @@
     triggerDownloadBlob(blob, filename);
   }
 
+  function hasDirectEditPermission() {
+    const appVm = getAppVm();
+    const auth = appVm && appVm.$store && appVm.$store.state && appVm.$store.state.auth;
+    if (!auth || typeof auth !== 'object' || Object.keys(auth).length === 0) return true;
+    return Object.prototype.hasOwnProperty.call(auth, 'api/product/editOnSaleTimeAndRemark')
+      ? Boolean(auth['api/product/editOnSaleTimeAndRemark'])
+      : true;
+  }
+
+  function requestDirectWriteConfirm() {
+    const picked = state.results.filter((r) => r.selected && normalizeYMD(r.edited_date, '-'));
+    if (!picked.length) {
+      state.errorText = '请至少勾选 1 条已确认日期的记录再回填。';
+      state.confirmWritePlan = null;
+      renderModal();
+      return null;
+    }
+    if (!hasDirectEditPermission()) {
+      state.errorText = '当前账号缺少「销售 → Listing → 编辑本地信息」权限，无法直接回填；请改点「导出 V357 表」交由主管或管理员导入。';
+      state.confirmWritePlan = null;
+      renderModal();
+      return null;
+    }
+    const plan = planDirectWriteBatches(picked, { allowOverwrite: state.allowOverwrite });
+    if (plan.skippedNonBlank.length > 0 && !state.allowOverwrite) {
+      state.errorText = `选中项中有 ${plan.skippedNonBlank.length} 条已有开售时间，默认只补空白项，请先取消勾选已有值行。`;
+      state.confirmWritePlan = null;
+      renderModal();
+      return null;
+    }
+    if (!plan.totalItems) {
+      state.errorText = '没有有效的待回填记录（请检查店铺 ID、MSKU 与日期格式）。';
+      state.confirmWritePlan = null;
+      renderModal();
+      return null;
+    }
+    state.errorText = '';
+    state.lastWriteInfo = null;
+    state.confirmWritePlan = plan;
+    renderModal();
+    return plan;
+  }
+
+  async function executeDirectBackfill() {
+    const plan = state.confirmWritePlan;
+    if (!plan || !plan.batches || !plan.batches.length || state.writing || state.loading) return null;
+
+    state.writing = true;
+    state.cancelRequested = false;
+    state.confirmWritePlan = null;
+    state.errorText = '';
+    state.lastWriteInfo = null;
+    state.progressPct = 5;
+    state.progressText = `准备一键回填 ${plan.totalItems} 条开售时间（共 ${plan.batches.length} 批）…`;
+    renderModal();
+
+    const appVm = getAppVm();
+    const rowByKey = new Map();
+    for (const r of state.results) {
+      rowByKey.set(`${Number(r.sid || 0)}\u0000${r.msku}`, r);
+    }
+
+    let succeededCount = 0;
+    let failedCount = 0;
+    const failedBatches = [];
+    const writtenItems = [];
+    let cancelled = false;
+
+    try {
+      for (let i = 0; i < plan.batches.length; i++) {
+        if (state.cancelRequested) {
+          cancelled = true;
+          break;
+        }
+        const batch = plan.batches[i];
+        state.progressText = `正在直接回填领星 批次 ${i + 1}/${plan.batches.length}（日期 ${batch.on_sale_time}，${batch.sid_msku.length} 条）…`;
+        state.progressPct = Math.round(((i + 0.5) / plan.batches.length) * 90);
+        renderModal();
+
+        // 严格只传 on_sale_time 与 sid_msku，绝不传 first_order_time / remark
+        const payload = {
+          on_sale_time: batch.on_sale_time,
+          sid_msku: batch.sid_msku.map((p) => ({ store_id: Number(p.store_id), msku: String(p.msku) })),
+        };
+        try {
+          const res = await appVm.$gwPost('/listing-api/api/product/editOnSaleTimeAndRemark', payload);
+          if (res && Number(res.code) === 1) {
+            succeededCount += payload.sid_msku.length;
+            for (const p of payload.sid_msku) {
+              const row = rowByKey.get(`${p.store_id}\u0000${p.msku}`);
+              if (row) {
+                row.current_on_sale_time = batch.on_sale_time;
+                row.status = 'written';
+                row.selected = false;
+                row.reason = `已于 ${new Date().toLocaleTimeString()} 直接回填开售时间 ${batch.on_sale_time}`;
+              }
+              writtenItems.push({ store_id: p.store_id, msku: p.msku, on_sale_time: batch.on_sale_time });
+            }
+          } else {
+            failedCount += payload.sid_msku.length;
+            failedBatches.push({
+              on_sale_time: batch.on_sale_time,
+              count: payload.sid_msku.length,
+              error: extractErrorMessage(res),
+            });
+          }
+        } catch (err) {
+          failedCount += payload.sid_msku.length;
+          failedBatches.push({
+            on_sale_time: batch.on_sale_time,
+            count: payload.sid_msku.length,
+            error: extractErrorMessage(err),
+          });
+        }
+        if (i + 1 < plan.batches.length) await sleep(80);
+      }
+
+      if (succeededCount > 0) {
+        const scVm = findScListingVm();
+        if (scVm && typeof scVm.getOnlineList === 'function') {
+          try { scVm.getOnlineList(); } catch {}
+        }
+      }
+
+      state.lastWriteInfo = {
+        succeededCount,
+        failedCount,
+        batchCount: plan.batches.length,
+        distinctDates: plan.distinctDates,
+        failedBatches,
+        writtenItems,
+        cancelled,
+        finishedAt: new Date().toLocaleTimeString(),
+      };
+      if (failedBatches.length > 0) {
+        state.errorText = `有 ${failedCount} 条（${failedBatches.length} 批）回填失败：${failedBatches[0].error}`;
+      }
+    } finally {
+      state.writing = false;
+      state.cancelRequested = false;
+      state.progressText = '';
+      state.progressPct = 0;
+      renderModal();
+    }
+    return state.lastWriteInfo;
+  }
+
   function openNativeImportLocalInfo() {
     closeModal();
     const importBtn = Array.from(document.querySelectorAll('button'))
@@ -1340,7 +1559,7 @@
       if (state.statusFilter === 'ready' && r.status !== 'ready') return false;
       if (state.statusFilter === 'warn' && !['warn_window_clipped', 'warn_after_first_order', 'no_ledger_sync'].includes(r.status)) return false;
       if (state.statusFilter === 'no_sellable' && r.status !== 'no_sellable') return false;
-      if (state.statusFilter === 'already_filled' && r.status !== 'already_filled') return false;
+      if (state.statusFilter === 'already_filled' && r.status !== 'already_filled' && r.status !== 'written') return false;
       if (kw) {
         const hay = `${r.msku} ${r.asin} ${r.fnsku} ${r.seller_name} ${r.country}`.toLowerCase();
         if (!hay.includes(kw)) return false;
@@ -1416,6 +1635,7 @@
       #${MODAL_ID} .lxos-banner.info { background: #eff6ff; color: #1e40af; border-bottom: 1px solid #dbeafe; }
       #${MODAL_ID} .lxos-banner.error { background: #fef2f2; color: #991b1b; border-bottom: 1px solid #fecaca; }
       #${MODAL_ID} .lxos-banner.success { background: #ecfdf5; color: #065f46; border-bottom: 1px solid #a7f3d0; }
+      #${MODAL_ID} .lxos-banner.confirm { background: #fffbeb; color: #92400e; border-bottom: 1px solid #fde68a; }
       #${MODAL_ID} .lxos-prog-track { width: 160px; height: 6px; background: #dbeafe; border-radius: 999px; overflow: hidden; }
       #${MODAL_ID} .lxos-prog-bar { height: 100%; background: #2563eb; transition: width 0.2s; }
       #${MODAL_ID} .lxos-subbar {
@@ -1458,6 +1678,7 @@
   function statusBadgeHtml(status) {
     const map = {
       ready: ['ready', '候选就绪'],
+      written: ['ready', '已回填'],
       warn_window_clipped: ['warn', '首日期初>0·需扩窗'],
       warn_after_first_order: ['warn', '晚于首单·需复核'],
       no_ledger_sync: ['warn', '可售>0·账未同步'],
@@ -1503,7 +1724,8 @@
     const warnCount = state.results.filter((r) => ['warn_window_clipped', 'warn_after_first_order', 'no_ledger_sync'].includes(r.status)).length;
     const clippedCount = state.results.filter((r) => r.status === 'warn_window_clipped').length;
     const noSellableCount = state.results.filter((r) => r.status === 'no_sellable').length;
-    const filledCount = state.results.filter((r) => r.status === 'already_filled').length;
+    const filledCount = state.results.filter((r) => r.status === 'already_filled' || r.status === 'written').length;
+    const busy = state.loading || state.writing;
 
     const filtered = getFilteredResults();
     const totalPages = Math.max(1, Math.ceil(filtered.length / PREVIEW_PAGE_SIZE));
@@ -1519,7 +1741,7 @@
         <div class="lxos-head">
           <div>
             <div class="lxos-title">Listing 开售时间回填助手 <span style="font-size:11px;color:#2563eb;font-weight:500;">v${SCRIPT_VERSION}</span></div>
-            <div class="lxos-sub">口径：同店铺、同站点、同 MSKU 的 FBA 可售（SELLABLE）首次 0→正 日期 · 支持跨页/整店拉取 · 只补空值 · 生成领星 V357 导入表（不自动写入）</div>
+            <div class="lxos-sub">口径：同店铺、同站点、同 MSKU 的 FBA 可售（SELLABLE）首次 0→正 日期 · 支持跨页/整店拉取 · 确认后一键直接回填（只补空值，不改首单与备注），亦支持导出 V357 表</div>
           </div>
           <button class="lxos-close" data-act="close" title="关闭">×</button>
         </div>
@@ -1548,9 +1770,9 @@
           </div>
 
           <div class="lxos-group" style="margin-left:auto;">
-            ${clippedCount > 0 && !state.loading ? `<button class="lxos-btn" data-act="expand90">向前扩窗 90 天</button>` : ''}
-            ${state.loading
-              ? `<button class="lxos-btn lxos-btn-danger" data-act="cancel">停止查询</button>`
+            ${clippedCount > 0 && !busy ? `<button class="lxos-btn" data-act="expand90">向前扩窗 90 天</button>` : ''}
+            ${busy
+              ? `<button class="lxos-btn lxos-btn-danger" data-act="cancel">${state.writing ? '停止回填' : '停止查询'}</button>`
               : `<button class="lxos-btn lxos-btn-primary" data-act="query">开始批量查询</button>`}
           </div>
 
@@ -1577,6 +1799,20 @@
           </div>
         ` : ''}
         ${state.errorText ? `<div class="lxos-banner error"><span>⚠️ ${xmlEscape(state.errorText)}</span></div>` : ''}
+        ${state.confirmWritePlan ? `
+          <div class="lxos-banner confirm">
+            <span>⚠️ <strong>确认直接回填领星？</strong>将写入 <strong>${state.confirmWritePlan.totalItems}</strong> 条开售时间（覆盖 ${state.confirmWritePlan.distinctDates.length} 个日期：${xmlEscape(state.confirmWritePlan.distinctDates.slice(0, 4).join('、'))}${state.confirmWritePlan.distinctDates.length > 4 ? ' 等' : ''}，分 ${state.confirmWritePlan.batches.length} 批提交）。仅更新「开售时间」，不改首单时间与备注，不覆盖已有值。</span>
+            <div class="lxos-group">
+              <button class="lxos-btn lxos-btn-success" data-act="confirm-direct-write">确认回填领星</button>
+              <button class="lxos-btn" data-act="cancel-direct-write">取消</button>
+            </div>
+          </div>
+        ` : ''}
+        ${state.lastWriteInfo ? `
+          <div class="lxos-banner ${state.lastWriteInfo.failedCount > 0 ? 'confirm' : 'success'}">
+            <span>${state.lastWriteInfo.failedCount > 0 ? '⚠️' : '✅'} 一键回填完成（${xmlEscape(state.lastWriteInfo.finishedAt)}）：成功 <strong>${state.lastWriteInfo.succeededCount}</strong> 条${state.lastWriteInfo.failedCount > 0 ? `，失败 <strong>${state.lastWriteInfo.failedCount}</strong> 条` : ''}${state.lastWriteInfo.cancelled ? '（已中途停止）' : ''}。Listing 列表已自动刷新。</span>
+          </div>
+        ` : ''}
         ${state.lastExportInfo ? `
           <div class="lxos-banner success">
             <span>✅ 已生成领星 V357 导入表：<strong>${xmlEscape(state.lastExportInfo.filename)}</strong>（共 ${state.lastExportInfo.exportedCount} 条${state.lastExportInfo.fileCount > 1 ? `，已按 5,000 条上限拆为 ${state.lastExportInfo.fileCount} 份` : ''}${state.lastExportInfo.skippedDuplicates ? `，已去重 ${state.lastExportInfo.skippedDuplicates} 条` : ''}）。请打开「导入本地信息」，<strong>只勾选「开售时间」</strong>后上传。</span>
@@ -1672,8 +1908,9 @@
               <span style="font-size:12px;color:#4b5563;">${state.previewPage} / ${totalPages}</span>
               <button class="lxos-btn lxos-btn-xs" data-act="next-page" ${state.previewPage >= totalPages ? 'disabled' : ''}>下一页</button>
             ` : ''}
-            <button class="lxos-btn" data-act="export-csv" ${state.results.length === 0 ? 'disabled' : ''}>导出证据 CSV</button>
-            <button class="lxos-btn lxos-btn-success" data-act="export-xlsx" ${selectedCount === 0 ? 'disabled' : ''}>生成领星 V357 导入表 (${selectedCount} 条)</button>
+            <button class="lxos-btn" data-act="export-csv" ${state.results.length === 0 || busy ? 'disabled' : ''}>导出证据 CSV</button>
+            <button class="lxos-btn" data-act="export-xlsx" ${selectedCount === 0 || busy ? 'disabled' : ''}>导出 V357 表 (${selectedCount})</button>
+            <button class="lxos-btn lxos-btn-success" data-act="direct-write" ${selectedCount === 0 || busy ? 'disabled' : ''}>一键回填开售时间 (${selectedCount} 条)</button>
             <button class="lxos-btn" data-act="close">关闭</button>
           </div>
         </div>
@@ -1722,6 +1959,9 @@
       runCandidateLookup(addDaysYMD(baseStart, -90));
     } else if (act === 'export-xlsx') exportSelectedXlsx();
     else if (act === 'export-csv') exportEvidenceCsvFile();
+    else if (act === 'direct-write') requestDirectWriteConfirm();
+    else if (act === 'confirm-direct-write') executeDirectBackfill();
+    else if (act === 'cancel-direct-write') { state.confirmWritePlan = null; renderModal(); }
     else if (act === 'open-native-import') openNativeImportLocalInfo();
     else if (act === 'filter-status') {
       state.statusFilter = actEl.getAttribute('data-val') || 'all';
@@ -1846,6 +2086,8 @@
     fetchDetailForRow,
     fetchDetailsForVisiblePage,
     exportSelectedXlsx,
+    requestDirectWriteConfirm,
+    executeDirectBackfill,
     openNativeImportLocalInfo,
     teardown() {
       observer.disconnect();
