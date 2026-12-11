@@ -8,10 +8,10 @@ const path = require('node:path');
 const SCRIPT_PATH = path.join(__dirname, '..', 'lingxing-listing-onsale-backfill.user.js');
 const core = require(SCRIPT_PATH);
 
-test('Userscript 元数据头与自动更新链接合规且不含写入接口', () => {
+test('Userscript 元数据头、自动更新链接合规且仅调用 editOnSaleTimeAndRemark 直写接口', () => {
   const src = fs.readFileSync(SCRIPT_PATH, 'utf8');
   assert.match(src, /@name\s+领星 ERP Listing 开售时间回填助手/);
-  assert.match(src, /@version\s+0\.1\.0\b/);
+  assert.match(src, /@version\s+0\.2\.0\b/);
   assert.match(src, /@match\s+https:\/\/erp\.lingxing\.com\/erp\/\*/);
   assert.match(
     src,
@@ -21,8 +21,8 @@ test('Userscript 元数据头与自动更新链接合规且不含写入接口', 
     src,
     /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/wrangler1024\/crossborder-userscripts\/main\/scripts\/lingxing-listing-onsale-backfill\/lingxing-listing-onsale-backfill\.user\.js/
   );
-  // 安全红线：脚本内不得调用任何领星写入接口
-  assert.doesNotMatch(src, /editOnSaleTimeAndRemark/);
+  // 仅使用原生 editOnSaleTimeAndRemark 直写接口，且不直接调用上传导入接口
+  assert.match(src, /\/listing-api\/api\/product\/editOnSaleTimeAndRemark/);
   assert.doesNotMatch(src, /importLocalInfo/);
 });
 
@@ -203,4 +203,32 @@ test('V357 XLSX 生成（去重、Excel 日期序列号、OOXML 结构完整）�
   assert.match(csv, /YD-DY-261005/);
   assert.match(csv, /2026\/11\/03/);
   assert.match(csv, /FBA19V4QTDQN/);
+});
+
+test('planDirectWriteBatches 按日期分组分批、严格只含 on_sale_time/sid_msku 且默认拦截已有值', () => {
+  const plan = core.planDirectWriteBatches([
+    { sid: 12439, msku: 'A1', edited_date: '2026-11-23', current_on_sale_time: '' },
+    { sid: 12439, msku: 'A2', edited_date: '2026-11-23', current_on_sale_time: '' },
+    { sid: 12439, msku: 'A3', edited_date: '2026-11-23', current_on_sale_time: '' },
+    { sid: 12439, msku: 'A1', edited_date: '2026-11-23', current_on_sale_time: '' }, // duplicate
+    { sid: 12439, msku: 'B1', edited_date: '2026-11-16', current_on_sale_time: '' },
+    { sid: 12439, msku: 'FILLED', edited_date: '2026-11-03', current_on_sale_time: '2026-11-01' }, // non-blank
+  ], { batchSize: 2 });
+
+  assert.equal(plan.totalItems, 4);
+  assert.deepEqual(plan.distinctDates, ['2026-11-16', '2026-11-23']);
+  assert.equal(plan.skippedDuplicates.length, 1);
+  assert.equal(plan.skippedNonBlank.length, 1);
+  assert.equal(plan.batches.length, 3);
+  assert.deepEqual(plan.batches[0], {
+    on_sale_time: '2026-11-16',
+    sid_msku: [{ store_id: 12439, msku: 'B1' }],
+  });
+  assert.equal(plan.batches[1].on_sale_time, '2026-11-23');
+  assert.equal(plan.batches[1].sid_msku.length, 2);
+  assert.equal(plan.batches[2].sid_msku.length, 1);
+  // 严格校验不包含 first_order_time 与 remark
+  for (const b of plan.batches) {
+    assert.deepEqual(Object.keys(b).sort(), ['on_sale_time', 'sid_msku']);
+  }
 });
