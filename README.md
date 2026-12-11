@@ -15,6 +15,7 @@
 | **深孚 ERP 可发货预览** | 按库存归属预览现货与可加工套数，带入 FBA 发货计划 | [油猴一键安装](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ship-ready-preview/lingxing-ship-ready-preview.user.js) / [Chrome 扩展包](https://github.com/wrangler1024/crossborder-userscripts/releases/tag/lingxing-ship-ready-preview-v0.1.17) |
 | **领星 ERP 禁用双指滑动后退** | 在领星查看宽表格（如「产品表现」）时，左右拖动误触发浏览器后退 | [一键安装](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-disable-swipe-back/lingxing-disable-swipe-back.user.js) |
 | **领星 ERP 列模板一键应用** | 在领星各列表页的列配置面板里一键载入团队列模版、导入 / 导出配置文件（原名「领星产品表现 列模板一键应用」）；载入只改面板草稿，点原生「保存并应用」才生效 | [油猴一键安装](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-product-column-preset/lingxing-product-column-preset.user.js) / [功能说明](./scripts/lingxing-product-column-preset/README.md) |
+| **领星 FBA 售价试算** | 在 Listing 的定价利润试算弹窗计算清货保本价、清货回款价和新品售价 | [油猴一键安装](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-clearance-price/lingxing-clearance-price.user.js) / [功能说明](./scripts/lingxing-clearance-price/README.md) |
 
 ## 🧪 新开发脚本（待验收）
 
