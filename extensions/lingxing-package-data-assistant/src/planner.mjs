@@ -48,7 +48,7 @@ export function createPlan(report, store, listings, products, { mode = 'overwrit
   for (const row of report.rows) {
     try {
       validateReportMarket(row, store);
-      if (row.errors.length) throw new Error(row.errors.join('；'));
+      if (row.errors.length) throw Object.assign(new Error(row.errors.join('；')), { reason: row.errorKind || 'invalid' });
       const binding = matchListing(row, store, listings);
       const raw = products.get(binding.productId);
       if (raw instanceof Error) throw raw;

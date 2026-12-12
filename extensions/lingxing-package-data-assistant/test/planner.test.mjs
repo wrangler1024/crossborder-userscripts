@@ -29,7 +29,9 @@ test('other sites are skipped while unknown sites, different local products and 
   const other = plan({ store: { ...STORE, country: 'US' } })[0]; assert.equal(other.status.key, 'skipped'); assert.equal(other.status.kind, 'other_market'); assert.match(other.status.text, /GB.*US.*已跳过/); assert.throws(() => recordIntent(other), /仅可执行/);
   assert.equal(plan({ report: reportRows([['AMZ-001', 'B0TEST0001', '', 'UNKNOWN', '', '15', '10', '3', 'cm', '90', 'g']]) })[0].status.kind, 'market');
   assert.equal(plan({ products: new Map([['2001', product({ sku: 'WRONG' })]]) })[0].status.key, 'issue');
-  assert.equal(plan({ report: reportRows([['AMZ-001', 'B0TEST0001', '', 'UK', '', '15', '10', '3', 'cm', '', 'g']]) })[0].status.key, 'issue');
+  const incomplete = plan({ report: reportRows([['AMZ-001', 'B0TEST0001', '', 'UK', '', '15', '10', '3', 'cm', '--', 'g']]) })[0];
+  assert.equal(incomplete.status.key, 'issue'); assert.equal(incomplete.status.kind, 'incomplete'); assert.match(incomplete.status.text, /缺少单品毛重/); assert.throws(() => recordIntent(incomplete), /仅可执行/);
+  assert.equal(plan({ report: reportRows([['AMZ-001', 'B0TEST0001', '', 'UK', '', '15', '10', '3', 'cm', '-5', 'g']]) })[0].status.kind, 'invalid');
 });
 test('fill requires all four old fields empty; overwrite never auto-selects or blends partial values', () => {
   const p = product(); p.spec_info.spec_pack_list[0].cg_package_length = '8';
