@@ -143,6 +143,7 @@ test('6. 双表 XLSX 与 CSV 导出格式完整无损', () => {
   assert.equal(xlsx[0], 0x50); // 'P'
   assert.equal(xlsx[1], 0x4b); // 'K'
   const text = new TextDecoder().decode(xlsx);
+  assert.ok(text.includes('<cellStyle name="Normal" xfId="0" builtinId="0"/>'));
   assert.ok(text.includes('店铺测款汇总'));
   assert.ok(text.includes('单品测款诊断明细'));
   assert.ok(text.includes('示例店4-AU-测试员'));
