@@ -181,7 +181,7 @@ test('只读查询沿用页面筛选，切换范围和分页不完整时禁止�
     },
     $gwPost: async (path, payload) => {
       requests.push([path, payload.sids, payload.offset]);
-      const list = payload.offset ? [] : [{ store_id: 1, msku: 'DEMO', fulfillment_channel_type: 'FBA', status: 1 }];
+      const list = payload.offset ? [] : [{ store_id: 1, msku: 'DEMO', open_date: '2024-03-01', fulfillment_channel_type: 'FBA', status: 1 }];
       return { code: 1, data: { total: partial ? 2 : 1, list } };
     },
   };
@@ -207,4 +207,95 @@ test('只读查询沿用页面筛选，切换范围和分页不完整时禁止�
   await api.runDiagnosis();
   assert.equal(requests.length, count);
   assert.match(api.state.errorMsg, /页面筛选/);
+});
+
+test('刊登日含当日，旧首单和旧开售排除，美国站正常商品保留', () => {
+  const row = { marketplace: '美国', open_date: '2026-07-27 08:00 PDT', store_id: 7 };
+  const raw = [
+    { ...row, first_order_time: '2026-05-10' },
+    { ...row, on_sale_time: '2026-07-26' },
+    { ...row, on_sale_time: '2026-07-27', first_order_time: '2026-07-27' },
+    { ...row, open_date: '' }, { ...row, open_date: '2027-01-01' },
+  ].map((r, i) => Core.normalizeRow({ ...r, msku: 'EX' + i }));
+  const scope = Core.listingScope(raw, TODAY);
+  assert.equal(scope.historical, 2);
+  assert.equal(scope.unverified, 2);
+  assert.deepEqual(scope.included.map(r => r.msku), ['EX2']);
+  assert.equal(Core.firstOrderText(Core.diagnoseRow(scope.included[0], TODAY)), '0 天');
+  assert.equal(Core.parseYMD('05/11/2026 01:02 BST', '英国'), '2026-11-05');
+  assert.equal(Core.parseYMD('22/10/2026 AEDT', 'AU'), '2026-10-22');
+  assert.equal(Core.parseYMD('11/05/2026 PDT', 'US'), '2026-11-05');
+  assert.equal(Core.parseYMD('31/02/2026', '澳洲'), '');
+});
+
+test('缺开售四类互斥，首单优先，空耗时不作零天或未破零，导出保留分型', () => {
+  const items = [
+    { first_order_time: '2026-12-09', afn_fulfillable_quantity: 8 },
+    { afn_fulfillable_quantity: 4, afn_inbound_shipped_quantity: 2 },
+    { afn_inbound_receiving_quantity: 3 }, {},
+  ].map((r, i) => Core.diagnoseRow(Core.normalizeRow({ ...r, open_date: '2026-01-01', msku: 'DEMO'+i }), TODAY));
+  const summary = Core.summarizeDiagnosis(items);
+  assert.deepEqual(summary.pendingCounts, { ordered: 1, stocked: 1, inbound: 1, idle: 1 });
+  assert.equal(summary.missingOnSale, 4);
+  assert.equal(summary.withOnSale, 0);
+  assert.equal(summary.silentWarnPlus, 0);
+  assert.equal(summary.breakZeroRate, null);
+  assert.equal(Core.firstOrderText(items[0]), '已破零 · 耗时待核');
+  const csv = Core.buildDiagnosisCsv(items);
+  const xlsx = new TextDecoder().decode(Core.buildDiagnosisXlsx(summary, items));
+  for (const r of items) {
+    assert.equal(r.daysToFirstOrder, null);
+    assert.ok(csv.includes(r.categoryLabel) && xlsx.includes(r.categoryLabel));
+  }
+});
+
+test('首单在刊登后但早于开售，只统计出单事实，排除在耗时和高潜之外', () => {
+  const r = Core.diagnoseRow(Core.normalizeRow({ open_date: '2026-09-01', first_order_time: '2026-10-20', on_sale_time: '2026-10-21', fourteen_volume: 20 }), TODAY);
+  const summary = Core.summarizeDiagnosis([r]);
+  assert.equal(summary.ordered, 1);
+  assert.equal(summary.hotFast, 0);
+  assert.equal(summary.timedOrders, 0);
+  assert.equal(summary.stores[0].cohort14Base, 0);
+  assert.equal(r.category, 'date_conflict');
+  assert.equal(r.daysToFirstOrder, null);
+});
+
+test('待补明细按店铺和关键词过滤，刊登前美国历史不展示或导出', async (t) => {
+  const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
+    url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const list = [
+    { first_order_time: '2024-01-01', msku: 'HISTORY' },
+    { first_order_time: '2024-03-01', msku: 'NEW' },
+    { afn_fulfillable_quantity: 2, msku: 'NOW', store_id: 2 },
+  ].map(r => ({ store_id: 1, marketplace: 'US', status: 1, open_date: '2024-02-01', fulfillment_channel_type: 'FBA', ...r }));
+  document.querySelector('#app').__vue__ = {
+    $options: { name: 'ScListing' }, getParams: () => ({}),
+    $get: async () => ({ sellers: [{ sid: 1, name: 'Example' }, { sid: 2, name: 'Demo' }] }),
+    $gwPost: async () => ({ code: 1, data: { total: list.length, list } }),
+  };
+  window.eval(fs.readFileSync(require.resolve('../lingxing-listing-test-diagnosis.user.js'), 'utf8'));
+  const api = window.__lxTestDiag;
+  t.after(() => { api.teardown(); window.close(); });
+  api.state.modalOpen = true;
+  await api.runDiagnosis();
+  assert.equal(api.state.summary.totalRows, 2);
+  assert.match(api.state.progressText, /已排除刊登前记录 1/);
+  document.querySelector('[data-act="pending-all"]').click();
+  document.querySelector('[data-val="pending:ordered"]').click();
+  assert.equal(api.getFilteredDetailRows().length, 1);
+  assert.match(document.querySelector('.lxtd-table').textContent, /已破零 · 耗时待核/);
+  assert.doesNotMatch(Core.buildDiagnosisCsv(api.state.diagnosedRows), /HISTORY/);
+  const select = document.querySelector('[data-field="storeFilter"]');
+  select.value = '2';
+  select.dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.equal(api.getFilteredDetailRows().length, 0);
+  document.querySelector('[data-val="pending:stocked"]').click();
+  assert.equal(api.getFilteredDetailRows()[0].msku, 'NOW');
+  const input = document.querySelector('[data-field="searchKeyword"]');
+  input.value = 'OTHER';
+  input.dispatchEvent(new window.Event('input', { bubbles: true }));
+  assert.equal(api.getFilteredDetailRows().length, 0);
 });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.1.0
+// @version      0.2.0
 // @description  在领星「销售 → Listing」页面一键开展全量精铺测款诊断：基于开售时间、首单时间、真实日均销量、广告花费与可售/在途库存，输出同龄 7/14 天破零率、店铺横向对比、四象限与沉默款分级预警清单，并支持一键导出双 Sheet Excel 与 CSV（只读，范围以登录账号权限为准）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.1.0';
+  const SCRIPT_VERSION = '0.2.0';
   const LISTING_PAGE_SIZE = 200;
 
   const DEFAULT_CONFIG = {
@@ -37,14 +37,63 @@
     cold_start: { label: '冷启动观察', order: 7 },
     no_stock_idle: { label: '无货待售', order: 8 },
     missing_onsale: { label: '待补开售时间', order: 9 },
+    date_conflict: { label: '日期冲突', order: 10 },
   };
+
+  // 只根据 Listing 的字段分组，不推断实际的分类账同步状态。
+  const PENDING = {
+    ordered: { label: '已破零待核', tone: 'silent_decision', advice: '已有首单，核对首次可售日期后再计算破零耗时' },
+    stocked: { label: '有货待同步', tone: 'missing_onsale', advice: '已有可售库存，等待开售时间同步，持续缺失请复核' },
+    inbound: { label: '在途待上架', tone: 'steady_order', advice: '当前无可售库存，跟进入仓及接收进度' },
+    idle: { label: '无货待核', tone: 'no_stock_idle', advice: '暂无可售及在途库存，核对发货安排和历史库存' },
+  };
+
+  function pendingReason(row) {
+    if (row.first_order_date) return 'ordered';
+    if (row.sellable > 0) return 'stocked';
+    if (row.inbound > 0) return 'inbound';
+    return 'idle';
+  }
+
+  function firstOrderText(r) {
+    if (r.dateAnomaly) return '已破零 · 日期待核';
+    if (r.daysToFirstOrder != null) return r.daysToFirstOrder + ' 天';
+    if (r.hasOrder) return '已破零 · 耗时待核';
+    return r.on_sale_date ? '未破零' : '暂无首单';
+  }
 
   // ==================== Pure Core (Node-testable) ====================
 
-  function parseYMD(value) {
-    const m = String(value || '').trim().match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-    if (!m) return '';
-    return `${m[1]}-${String(Number(m[2])).padStart(2, '0')}-${String(Number(m[3])).padStart(2, '0')}`;
+  function parseYMD(value, country = '') {
+    const text = String(value || '').trim();
+    const iso = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)/);
+    const local = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?!\d)/);
+    let y, m, d;
+    if (iso) [, y, m, d] = iso;
+    else if (local && /^(英国|澳洲|澳大利亚|GB|UK|AU|United Kingdom|Australia)$/i.test(country)) {
+      [, d, m, y] = local;
+    } else if (local && /^(美国|US|United States)$/i.test(country)) {
+      [, m, d, y] = local;
+    } else return '';
+    const date = new Date(Date.UTC(+y, +m - 1, +d));
+    if (date.getUTCFullYear() !== +y || date.getUTCMonth() + 1 !== +m || date.getUTCDate() !== +d) return '';
+    return date.toISOString().slice(0, 10);
+  }
+
+  // 每条 MSKU 单独使用当前刊登日。历史首单不能当成这次刊登的首单或沉默款。
+  function listingScope(rows, today) {
+    let historical = 0;
+    let unverified = 0;
+    const included = rows.filter((r) => {
+      if (!r.open_date || r.open_date > today) { unverified++; return false; }
+      if ((r.first_order_date && r.first_order_date < r.open_date) ||
+          (r.on_sale_date && r.on_sale_date < r.open_date)) {
+        historical++;
+        return false;
+      }
+      return true;
+    });
+    return { included, historical, unverified };
   }
 
   function todayYMD(now = new Date()) {
@@ -114,9 +163,9 @@
       status: Number(raw.status ?? 1),
       is_fba: isFba,
       fulfillment_channel_type: fc || (isFba ? 'FBA' : 'FBM'),
-      on_sale_date: parseYMD(raw.on_sale_time),
-      first_order_date: parseYMD(raw.first_order_time),
-      open_date: parseYMD(raw.open_date || raw.open_date_display),
+      on_sale_date: parseYMD(raw.on_sale_time, country),
+      first_order_date: parseYMD(raw.first_order_time, country),
+      open_date: parseYMD(raw.open_date, country) || parseYMD(raw.open_date_display, country),
       sellable: Number(raw.afn_fulfillable_quantity || 0),
       inbound,
       reserved: Number(raw.afn_reserved_quantity || 0),
@@ -156,6 +205,8 @@
     const spend30Txt = row.spend30 > 0 ? `${cur}${row.spend30.toFixed(1)}` : '0';
 
     if (!row.on_sale_date) {
+      const reason = pendingReason(row);
+      const pending = PENDING[reason];
       return {
         ...row,
         ageDays: null,
@@ -167,10 +218,9 @@
         dos: null,
         isOos: false,
         category: 'missing_onsale',
-        categoryLabel: CATEGORY_META.missing_onsale.label,
-        advice: row.sellable > 0
-          ? '有可售库存，待核对并补齐开售时间'
-          : '暂无可售库存，待核对开售时间',
+        pendingReason: reason,
+        categoryLabel: pending.label,
+        advice: pending.advice,
       };
     }
 
@@ -182,7 +232,7 @@
     const rawD2fo = row.first_order_date ? diffDays(row.on_sale_date, row.first_order_date) : null;
     const dateAnomaly = rawD2fo !== null && rawD2fo < 0;
     const hasOrder = rawD2fo !== null;
-    const daysToFirstOrder = rawD2fo !== null ? Math.max(0, rawD2fo) : null;
+    const daysToFirstOrder = dateAnomaly ? null : rawD2fo;
 
     // 真实日均销量：开售不足30天按实际开售天数归一化，满30天按30天计算
     const denomDays = Math.min(30, ageDays);
@@ -194,7 +244,10 @@
     let category = 'cold_start';
     let advice = '';
 
-    if (!hasOrder) {
+    if (dateAnomaly) {
+      category = 'date_conflict';
+      advice = '首单早于开售，请核对两项日期，暂不计算破零耗时';
+    } else if (!hasOrder) {
       if (row.sellable <= 0) {
         category = 'no_stock_idle';
         advice = row.inbound > 0
@@ -240,8 +293,6 @@
       category = 'steady_order';
       if (isOos) {
         advice = `已断货（在途 ${row.inbound} 件），跟进入仓恢复动销`;
-      } else if (dateAnomaly) {
-        advice = '首单日期早于开售日期，建议核对历史开售时间';
       } else if (daysToFirstOrder > decisionDays) {
         advice = `慢破零（${daysToFirstOrder} 天出首单，日均 ${dailyVelocity} 单），关注转化与广告 ROI`;
       } else {
@@ -272,15 +323,19 @@
 
     const withOnSale = diagnosedRows.filter((r) => Boolean(r.on_sale_date));
     const missingOnSale = diagnosedRows.length - withOnSale.length;
+    const pendingCounts = Object.fromEntries(Object.keys(PENDING).map((key) => [key, 0]));
+    for (const r of diagnosedRows) {
+      if (r.pendingReason) pendingCounts[r.pendingReason]++;
+    }
     const ordered = withOnSale.filter((r) => r.hasOrder);
     const d2foList = ordered.map((r) => r.daysToFirstOrder).filter((x) => x !== null).sort((a, b) => a - b);
     const ageList = withOnSale.map((r) => r.ageDays).filter((x) => x !== null).sort((a, b) => a - b);
     const prepList = withOnSale.map((r) => r.prepDays).filter((x) => x !== null).sort((a, b) => a - b);
 
     // 同龄队列破零率（Cohort-fair）
-    const cohort7Base = withOnSale.filter((r) => r.ageDays >= warnDays);
+    const cohort7Base = withOnSale.filter((r) => !r.dateAnomaly && r.ageDays >= warnDays);
     const cohort7Hit = cohort7Base.filter((r) => r.hasOrder && r.daysToFirstOrder <= warnDays);
-    const cohort14Base = withOnSale.filter((r) => r.ageDays >= decisionDays);
+    const cohort14Base = withOnSale.filter((r) => !r.dateAnomaly && r.ageDays >= decisionDays);
     const cohort14Hit = cohort14Base.filter((r) => r.hasOrder && r.daysToFirstOrder <= decisionDays);
 
     const silentWarnPlus = withOnSale.filter((r) => !r.hasOrder && r.sellable > 0 && r.ageDays >= warnDays).length;
@@ -350,11 +405,11 @@
       st.velSum += r.dailyVelocity;
       st.spend30Sum += r.spend30;
       if (r.isOos) st.oos++;
-      if (r.ageDays >= warnDays) {
+      if (!r.dateAnomaly && r.ageDays >= warnDays) {
         st.c7Base++;
         if (r.hasOrder && r.daysToFirstOrder <= warnDays) st.c7Hit++;
       }
-      if (r.ageDays >= decisionDays) {
+      if (!r.dateAnomaly && r.ageDays >= decisionDays) {
         st.c14Base++;
         if (r.hasOrder && r.daysToFirstOrder <= decisionDays) st.c14Hit++;
       }
@@ -408,7 +463,7 @@
     return {
       totalRows: diagnosedRows.length,
       withOnSale: withOnSale.length,
-      missingOnSale,
+      missingOnSale, pendingCounts, timedOrders: d2foList.length,
       ordered: ordered.length,
       breakZeroRate: withOnSale.length > 0 ? (ordered.length / withOnSale.length) : null,
       cohort7Base: cohort7Base.length,
@@ -675,6 +730,7 @@
     SCRIPT_VERSION,
     DEFAULT_CONFIG,
     CATEGORY_META,
+    PENDING, firstOrderText, listingScope,
     parseYMD,
     todayYMD,
     diffDays,
@@ -867,7 +923,12 @@
       if (state.onlyOnSale && r.status !== 1) return false;
       return true;
     });
-    state.diagnosedRows = filtered.map((r) => diagnoseRow(r, today, state.config));
+    const { included, historical, unverified } = listingScope(filtered, today);
+    state.diagnosedRows = included.map((r) => diagnoseRow(r, today, state.config));
+    const counts = [`纳入 ${included.length} 条`];
+    if (historical) counts.push(`已排除刊登前记录 ${historical} 条`);
+    if (unverified) counts.push(`刊登日待核 ${unverified} 条`);
+    state.progressText = `诊断完成：${state.lastFetchDesc} ｜ ${counts.join('，')}`;
     state.summary = summarizeDiagnosis(state.diagnosedRows, state.config);
     state.page = 1;
   }
@@ -945,32 +1006,32 @@
       state.storeFilter = 'all';
       state.categoryFilter = 'all';
       recomputeLocal();
-      state.progressText = `诊断完成：${state.lastFetchDesc}`;
     } catch (err) {
       state.progressText = '诊断未完成';
       state.errorMsg = extractErrorMsg(err);
-      state.progressText = '';
     } finally {
       state.loading = false;
       renderModal();
     }
   }
 
-  function getFilteredDetailRows() {
+  function getFilteredDetailRows(category = state.categoryFilter) {
     const kw = state.searchKeyword.trim().toLowerCase();
     const { warnDays, decisionDays, stopDays } = state.config;
     const rows = state.diagnosedRows.filter((r) => {
       if (state.storeFilter !== 'all' && String(r.sid) !== String(state.storeFilter)) return false;
-      if (state.categoryFilter === 'silent_warn_plus') {
+      if (category === 'silent_warn_plus') {
         if (!(!r.hasOrder && r.on_sale_date && r.sellable > 0 && r.ageDays >= warnDays)) return false;
-      } else if (state.categoryFilter === 'silent_decision_plus') {
+      } else if (category === 'silent_decision_plus') {
         if (!(!r.hasOrder && r.on_sale_date && r.sellable > 0 && r.ageDays >= decisionDays)) return false;
-      } else if (state.categoryFilter === 'silent_stop_plus') {
+      } else if (category === 'silent_stop_plus') {
         if (!(!r.hasOrder && r.on_sale_date && r.sellable > 0 && r.ageDays >= stopDays)) return false;
-      } else if (state.categoryFilter === 'oos') {
+      } else if (category === 'oos') {
         if (!r.isOos) return false;
-      } else if (state.categoryFilter !== 'all') {
-        if (r.category !== state.categoryFilter) return false;
+      } else if (category.startsWith('pending:')) {
+        if (r.pendingReason !== category.slice(8)) return false;
+      } else if (category !== 'all') {
+        if (r.category !== category) return false;
       }
       if (kw) {
         const hay = `${r.msku} ${r.asin} ${r.local_name} ${r.local_sku} ${r.seller_name} ${r.principal}`.toLowerCase();
@@ -981,6 +1042,7 @@
 
     const priorityRank = (r) => {
       const orderMap = {
+        date_conflict: 0,
         silent_stop: 1,
         silent_decision: 2,
         stalled_after_order: 3,
@@ -991,7 +1053,8 @@
         no_stock_idle: 8,
         missing_onsale: 9,
       };
-      return orderMap[r.category] || 99;
+      if (r.pendingReason) return 9 + Object.keys(PENDING).indexOf(r.pendingReason);
+      return orderMap[r.category] ?? 99;
     };
 
     rows.sort((a, b) => {
@@ -1174,6 +1237,11 @@
       .lxtd-table a { color: var(--lxtd-primary); text-decoration: none; font-weight: 500; }
       .lxtd-table a:hover { color: var(--lxtd-strong); text-decoration: underline; }
       .lxtd-num { text-align: right !important; font-variant-numeric: tabular-nums; }
+      .lxtd-pending { background: #fff; border: 1px solid var(--lxtd-line); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+      .lxtd-pending small { color: var(--lxtd-copy); font-size: 11px; }
+      .lxtd-link { background: transparent; border: 0; padding: 0; font: inherit; color: var(--lxtd-strong); cursor: pointer; }
+      .lxtd-link:hover { text-decoration: underline; }
+      .lxtd-panel [data-tone="date_conflict"] { --lxtd-mark: #be514d; --lxtd-text: var(--lxtd-red); --lxtd-tint: #fcefeb; }
       .lxtd-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; align-items: center; }
       .lxtd-pill { padding: 4px 9px; border-radius: 7px; color: var(--lxtd-copy); }
       .lxtd-pill.active {
@@ -1222,7 +1290,7 @@
     const maxBucket = Math.max(1, ...sum.d2foBuckets.map((b) => b.count));
     const bucketHtml = sum.d2foBuckets.map((b) => {
       const w = Math.round((b.count / maxBucket) * 100);
-      const pct = sum.ordered > 0 ? `${((b.count / sum.ordered) * 100).toFixed(1)}%` : '0%';
+      const pct = sum.timedOrders > 0 ? `${((b.count / sum.timedOrders) * 100).toFixed(1)}%` : '0%';
       return `<div class="lxtd-bar-row">
         <div class="lxtd-bar-label">${escHtml(b.label)}</div>
         <div class="lxtd-bar-track"><div class="lxtd-bar-fill" style="width:${w}%;"></div></div>
@@ -1231,6 +1299,8 @@
     }).join('');
 
     const catOrder = ['hot_fast', 'steady_order', 'stalled_after_order', 'silent_stop', 'silent_decision', 'silent_warn', 'cold_start', 'missing_onsale'];
+    if (sum.catCounts.date_conflict) catOrder.push('date_conflict');
+    if (sum.catCounts.no_stock_idle) catOrder.push('no_stock_idle');
     const totalBase = Math.max(1, sum.totalRows);
     const catHtml = catOrder.map((k) => {
       const m = CATEGORY_META[k];
@@ -1265,7 +1335,7 @@
     return `
       <div class="lxtd-charts">
         <div class="lxtd-card">
-          <div class="lxtd-card-title">破零耗时分布（开售日 → 首单日，已出单 ${sum.ordered} 条）</div>
+          <div class="lxtd-card-title">破零耗时分布（开售日 → 首单日，可计算 ${sum.timedOrders} 条）</div>
           ${bucketHtml}
           <div style="font-size:11px;color:var(--lxtd-muted);margin-top:6px;">
             P50 中位：<b>${sum.medianD2fo != null ? sum.medianD2fo + ' 天' : '—'}</b> ｜ P75：<b>${sum.p75D2fo != null ? sum.p75D2fo + ' 天' : '—'}</b> ｜ 刊登→开售筹备中位：<b>${sum.medianPrep != null ? sum.medianPrep + ' 天' : '—'}</b>
@@ -1326,7 +1396,18 @@
     ];
 
     // 柱状图按单个分型筛选，常驻的沉默款按钮按天数累计。为单个分型单独显示选中态。
-    const selected = state.categoryFilter;
+    const pendingView = state.categoryFilter === 'missing_onsale' || state.categoryFilter.startsWith('pending:');
+    const selected = pendingView ? 'missing_onsale' : state.categoryFilter;
+    let pendingHtml = '';
+    if (pendingView) {
+      const group = getFilteredDetailRows('missing_onsale');
+      const filters = [['missing_onsale', '全部待补', group.length], ...Object.entries(PENDING).map(([key, meta]) =>
+        ['pending:' + key, meta.label, group.filter((r) => r.pendingReason === key).length, meta.tone])];
+      pendingHtml = `<div class="lxtd-pills lxtd-pending"><b>待补原因</b>${filters.map(([id, label, count, tone]) => {
+        const active = state.categoryFilter === id;
+        return `<button type="button" class="lxtd-pill${active ? ' active' : ''}" aria-pressed="${active}" data-act="set-cat" data-val="${id}" ${tone ? 'data-tone="' + tone + '"' : ''}>${label} (${count})</button>`;
+      }).join('')}<small>按当前店铺和搜索条件统计，缺开售日期不计入破零率</small></div>`;
+    }
     if (CATEGORY_META[selected] && !pills.some((p) => p.id === selected)) {
       pills.splice(1, 0, { id: selected, label: `${CATEGORY_META[selected].label} (${sum.catCounts[selected] || 0})` });
     }
@@ -1340,7 +1421,7 @@
       + sum.stores.map((s) => `<option value="${s.sid}" ${String(state.storeFilter) === String(s.sid) ? 'selected' : ''}>${escHtml(s.storeName)} (${s.total})</option>`).join('');
 
     const rowsHtml = slice.map((r) => {
-      const m = CATEGORY_META[r.category] || CATEGORY_META.cold_start;
+      const tone = PENDING[r.pendingReason]?.tone || r.category;
       const asinLink = r.asin_url
         ? `<a href="${escHtml(r.asin_url)}" target="_blank" rel="noopener">${escHtml(r.asin)}</a>`
         : escHtml(r.asin);
@@ -1358,7 +1439,7 @@
         </td>
         <td><div>${escHtml(r.seller_name)}</div><div class="lxtd-meta">${escHtml(r.country)}</div></td>
         <td>
-          <span class="lxtd-badge" data-tone="${escHtml(r.category)}">${escHtml(m.label)}</span>
+          <span class="lxtd-badge" data-tone="${escHtml(tone)}">${escHtml(r.categoryLabel)}</span>
           <div style="font-size:11px;color:var(--lxtd-copy);margin-top:3px;max-width:230px;line-height:1.35;">${escHtml(r.advice)}</div>
         </td>
         <td style="white-space:nowrap;">
@@ -1366,7 +1447,7 @@
           <div style="color:var(--lxtd-copy);">首单：${escHtml(r.first_order_date || '无')}</div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
-          <div><b>${r.daysToFirstOrder != null ? r.daysToFirstOrder + ' 天' : '未破零'}</b></div>
+          <div><b>${firstOrderText(r)}</b></div>
           <div class="lxtd-meta">在售 ${r.ageDays != null ? r.ageDays + ' 天' : '—'}</div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
@@ -1386,6 +1467,7 @@
 
     return `
       <div class="lxtd-pills">${pillHtml}</div>
+      ${pendingHtml}
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;font-size:12px;">
         <select data-field="storeFilter">${storeOptions}</select>
         <input type="text" data-field="searchKeyword" value="${escHtml(state.searchKeyword)}" placeholder="搜索 MSKU / ASIN / 品名 / 负责人…" style="width:240px;"/>
@@ -1446,7 +1528,7 @@
         <div class="lxtd-kpi">
           <div class="lxtd-kpi-label">已开售样本（覆盖 ${sum.stores.length} 店）</div>
           <div class="lxtd-kpi-val">${sum.withOnSale}</div>
-          <div class="lxtd-kpi-sub">待补开售时间：${sum.missingOnSale} 条</div>
+          <div class="lxtd-kpi-sub"><button type="button" class="lxtd-link" data-act="pending-all">待补开售 ${sum.missingOnSale} · 其中已破零 ${sum.pendingCounts.ordered} ›</button></div>
         </div>
         <div class="lxtd-kpi">
           <div class="lxtd-kpi-label">整体破零率</div>
@@ -1550,6 +1632,7 @@
 
   function closeModal() {
     if (state.loading) state.cancelRequested = true;
+    resetResults();
     state.modalOpen = false;
     renderModal();
   }
@@ -1566,6 +1649,14 @@
     else if (act === 'cancel') { state.cancelRequested = true; renderModal(); }
     else if (act === 'tab') { state.activeTab = actEl.getAttribute('data-val') || 'overview'; renderModal(); }
     else if (act === 'set-cat') { state.categoryFilter = actEl.getAttribute('data-val') || 'all'; state.page = 1; renderModal(); }
+    else if (act === 'pending-all') {
+      state.activeTab = 'details';
+      state.categoryFilter = 'missing_onsale';
+      state.storeFilter = 'all';
+      state.searchKeyword = '';
+      state.page = 1;
+      renderModal();
+    }
     else if (act === 'jump-cat') { state.activeTab = 'details'; state.categoryFilter = actEl.getAttribute('data-val') || 'all'; state.page = 1; renderModal(); }
     else if (act === 'jump-store') { state.activeTab = 'details'; state.storeFilter = actEl.getAttribute('data-sid') || 'all'; state.categoryFilter = 'all'; state.page = 1; renderModal(); }
     else if (act === 'prev-page') { if (state.page > 1) { state.page -= 1; renderModal(); } }
@@ -1596,12 +1687,10 @@
     if (f === 'selectedStoreSid') {
       state.selectedStoreSid = el.value;
       runDiagnosis();
-    } else if (f === 'onlyFba') {
-      state.onlyFba = !!el.checked;
-      if (state.rawRows.length) { recomputeLocal(); renderModal(); }
-    } else if (f === 'onlyOnSale') {
-      state.onlyOnSale = !!el.checked;
-      if (state.rawRows.length) { recomputeLocal(); renderModal(); }
+    } else if (f === 'onlyFba' || f === 'onlyOnSale') {
+      state[f] = !!el.checked;
+      if (state.scope !== 'filtered_all' && state.summary) runDiagnosis();
+      else if (state.rawRows.length) { recomputeLocal(); renderModal(); }
     } else if (f === 'warnDays' || f === 'decisionDays' || f === 'stopDays' || f === 'hotDailyVol') {
       const val = Number(el.value);
       if (Number.isFinite(val) && val > 0) {
