@@ -299,3 +299,12 @@ test('待补明细按店铺和关键词过滤，刊登前美国历史不展示�
   input.dispatchEvent(new window.Event('input', { bubbles: true }));
   assert.equal(api.getFilteredDetailRows().length, 0);
 });
+
+test('同店同 MSKU 旧行排在前时，保留本次刊登且只统计一次', () => {
+  const raw = { store_id: 1, msku: 'SAME', marketplace: 'US', open_date: '2026-07-27' };
+  const old = Core.normalizeRow({ ...raw, first_order_time: '2026-05-10' });
+  const current = Core.normalizeRow({ ...raw, first_order_time: '2026-08-01' });
+  const scope = Core.listingScope([old, current, current], TODAY);
+  assert.equal(scope.historical, 1);
+  assert.deepEqual(scope.included, [current]);
+});

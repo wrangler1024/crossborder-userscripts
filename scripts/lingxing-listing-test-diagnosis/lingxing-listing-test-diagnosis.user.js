@@ -93,7 +93,8 @@
       }
       return true;
     });
-    return { included, historical, unverified };
+    // 先按刊登日排除旧记录，再跨页去重，以免旧行遮住本次刊登。
+    return { included: dedupeRowsBySidMsku(included), historical, unverified };
   }
 
   function todayYMD(now = new Date()) {
@@ -913,7 +914,7 @@
     }
     if (state.cancelRequested) throw new Error('已取消诊断');
     if (collected.length < total) throw new Error('未能读取全部 Listing，请缩小筛选范围后重试');
-    return { rows: dedupeRowsBySidMsku(collected), total: total ?? collected.length, pagesFetched: pageNo };
+    return { rows: collected, total: total ?? collected.length, pagesFetched: pageNo };
   }
 
   function recomputeLocal() {
