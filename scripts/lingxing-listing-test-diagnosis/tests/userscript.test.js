@@ -1,0 +1,209 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { JSDOM } = require('jsdom');
+const Core = require('../lingxing-listing-test-diagnosis.user.js');
+
+const TODAY = '2026-12-12';
+
+test('1. 日期解析与天数差计算正确', () => {
+  assert.equal(Core.parseYMD('2026-11-12 03:44:40 PDT'), '2026-11-12');
+  assert.equal(Core.parseYMD('2026/12/6'), '2026-12-06');
+  assert.equal(Core.parseYMD(''), '');
+  assert.equal(Core.diffDays('2026-11-12', '2026-11-16'), 4);
+  assert.equal(Core.diffDays('2026-12-06', '2026-12-12'), 6);
+});
+
+test('2. 高潜快破零与真实日均销量按实际在售天数归一化', () => {
+  const row = Core.normalizeRow({
+    store_id: 1,
+    seller_name: '示例店1-CA-测试员',
+    marketplace: '加拿大',
+    msku: 'HOT-01',
+    asin: 'B0TEST0001',
+    status: 1,
+    fulfillment_channel_type: 'FBA',
+    on_sale_time: '2026-12-03', // age = 10 days
+    first_order_time: '2026-12-06', // d2fo = 3 days
+    open_date: '2026-11-15',
+    afn_fulfillable_quantity: 15,
+    afn_inbound_shipped_quantity: 50,
+    thirty_volume: 10,
+    fourteen_volume: 10,
+    thirty_spend: 25.5,
+    listing_price: 19.99,
+    currency_symbol: '$',
+    reviews_num: 3,
+    stars: 4.8,
+  });
+  const d = Core.diagnoseRow(row, TODAY);
+  assert.equal(d.ageDays, 10);
+  assert.equal(d.daysToFirstOrder, 3);
+  assert.equal(d.prepDays, 18);
+  assert.equal(d.dailyVelocity, 1.0); // 10 / min(30, 10)
+  assert.equal(d.dos, 15);
+  assert.equal(d.category, 'hot_fast');
+  assert.match(d.advice, /补货/);
+});
+
+test('3. 沉默款按 7 / 14 / 21 天阈值分级且区分是否投放广告', () => {
+  const base = {
+    store_id: 2,
+    seller_name: '示例店2-CA-测试员',
+    marketplace: '加拿大',
+    asin: 'B0SILENT',
+    status: 1,
+    fulfillment_channel_type: 'FBA',
+    afn_fulfillable_quantity: 20,
+    currency_symbol: '$',
+  };
+  const dWarn = Core.diagnoseRow(Core.normalizeRow({ ...base, msku: 'S-8', on_sale_time: '2026-12-05', thirty_spend: 0 }), TODAY);
+  assert.equal(dWarn.category, 'silent_warn');
+  assert.match(dWarn.advice, /0 广告/);
+
+  const dDec = Core.diagnoseRow(Core.normalizeRow({ ...base, msku: 'S-15', on_sale_time: '2026-11-28', thirty_spend: 42.3 }), TODAY);
+  assert.equal(dDec.category, 'silent_decision');
+  assert.match(dDec.advice, /广告已花 \$42\.3/);
+
+  const dStop = Core.diagnoseRow(Core.normalizeRow({ ...base, msku: 'S-25', on_sale_time: '2026-11-18', thirty_spend: 88 }), TODAY);
+  assert.equal(dStop.category, 'silent_stop');
+  assert.match(dStop.advice, /止损清仓/);
+});
+
+test('4. 破零后熄火与断货识别', () => {
+  const stalled = Core.diagnoseRow(Core.normalizeRow({
+    store_id: 3,
+    seller_name: '示例店3-UK-测试员',
+    marketplace: '英国',
+    msku: 'STALL-01',
+    status: 1,
+    fulfillment_channel_type: 'FBA',
+    on_sale_time: '2026-11-20',
+    first_order_time: '2026-11-24',
+    afn_fulfillable_quantity: 12,
+    thirty_volume: 2,
+    fourteen_volume: 0,
+    reviews_num: 1,
+    stars: 3.0,
+  }), TODAY);
+  assert.equal(stalled.category, 'stalled_after_order');
+  assert.match(stalled.advice, /近 14 天 0 单/);
+
+  const oos = Core.diagnoseRow(Core.normalizeRow({
+    store_id: 3,
+    seller_name: '示例店3-UK-测试员',
+    marketplace: '英国',
+    msku: 'OOS-01',
+    status: 1,
+    fulfillment_channel_type: 'FBA',
+    on_sale_time: '2026-11-20',
+    first_order_time: '2026-11-22',
+    afn_fulfillable_quantity: 0,
+    afn_inbound_shipped_quantity: 100,
+    thirty_volume: 40,
+    fourteen_volume: 15,
+  }), TODAY);
+  assert.equal(oos.isOos, true);
+  assert.equal(oos.category, 'hot_fast');
+  assert.match(oos.advice, /已断货/);
+});
+
+test('5. 同龄队列 7/14 天破零率不把未满 7/14 天新品计入分母', () => {
+  const items = [
+    // age=20, d2fo=5 -> counts in 7d (hit) and 14d (hit)
+    Core.diagnoseRow(Core.normalizeRow({ store_id: 1, seller_name: 'StoreA', marketplace: 'CA', msku: 'M1', status: 1, fulfillment_channel_type: 'FBA', on_sale_time: '2026-11-23', first_order_time: '2026-11-28', afn_fulfillable_quantity: 10, thirty_volume: 5, fourteen_volume: 3 }), TODAY),
+    // age=20, d2fo=10 -> counts in 7d (miss) and 14d (hit)
+    Core.diagnoseRow(Core.normalizeRow({ store_id: 1, seller_name: 'StoreA', marketplace: 'CA', msku: 'M2', status: 1, fulfillment_channel_type: 'FBA', on_sale_time: '2026-11-23', first_order_time: '2026-12-03', afn_fulfillable_quantity: 10, thirty_volume: 2, fourteen_volume: 2 }), TODAY),
+    // age=3, no order -> excluded from BOTH 7d and 14d cohort denominator!
+    Core.diagnoseRow(Core.normalizeRow({ store_id: 1, seller_name: 'StoreA', marketplace: 'CA', msku: 'M3', status: 1, fulfillment_channel_type: 'FBA', on_sale_time: '2026-12-10', afn_fulfillable_quantity: 10 }), TODAY),
+    // missing on_sale_time -> counted as missingOnSale
+    Core.diagnoseRow(Core.normalizeRow({ store_id: 1, seller_name: 'StoreA', marketplace: 'CA', msku: 'M4', status: 1, fulfillment_channel_type: 'FBA', on_sale_time: '', afn_fulfillable_quantity: 5 }), TODAY),
+  ];
+  const sum = Core.summarizeDiagnosis(items);
+  assert.equal(sum.withOnSale, 3);
+  assert.equal(sum.missingOnSale, 1);
+  assert.equal(sum.cohort7Base, 2);
+  assert.equal(sum.cohort7Rate, 0.5);
+  assert.equal(sum.cohort14Base, 2);
+  assert.equal(sum.cohort14Rate, 1.0);
+  assert.equal(sum.stores[0].cohort7Base, 2);
+  assert.equal(sum.stores[0].cohort14Rate, 1.0);
+});
+
+test('6. 双表 XLSX 与 CSV 导出格式完整无损', () => {
+  const rows = [
+    Core.diagnoseRow(Core.normalizeRow({
+      store_id: 4, seller_name: '示例店4-AU-测试员', marketplace: '澳洲', msku: 'SKU-1', asin: 'B0ABC',
+      local_name: '测试品,含逗号"引号"', status: 1, fulfillment_channel_type: 'FBA',
+      on_sale_time: '2026-11-10', first_order_time: '2026-11-14', afn_fulfillable_quantity: 20, thirty_volume: 12, fourteen_volume: 6,
+    }), TODAY),
+  ];
+  const sum = Core.summarizeDiagnosis(rows);
+  const xlsx = Core.buildDiagnosisXlsx(sum, rows);
+  assert.equal(xlsx[0], 0x50); // 'P'
+  assert.equal(xlsx[1], 0x4b); // 'K'
+  const text = new TextDecoder().decode(xlsx);
+  assert.ok(text.includes('店铺测款汇总'));
+  assert.ok(text.includes('单品测款诊断明细'));
+  assert.ok(text.includes('示例店4-AU-测试员'));
+
+  const csv = Core.buildDiagnosisCsv(rows);
+  assert.ok(csv.startsWith('\uFEFF'));
+  assert.ok(csv.includes('"测试品,含逗号""引号"""'));
+});
+
+test('外部文本在 CSV 中按文本导出，图片和 ASIN 仅接受 HTTPS', () => {
+  const row = Core.normalizeRow({
+    msku: '=1+1', local_name: ' +2', asin_url: 'file:///example', small_image_url: 'https://example.org/thumb.png',
+  });
+  assert.equal(row.asin_url, '');
+  assert.equal(row.image, 'https://example.org/thumb.png');
+  const csv = Core.buildDiagnosisCsv([Core.diagnoseRow(row, TODAY)]);
+  assert.ok(csv.includes("'=1+1"));
+  assert.ok(csv.includes("'+2"));
+});
+
+test('只读查询沿用页面筛选，切换范围和分页不完整时禁止导出旧结果', async (t) => {
+  const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
+    url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const requests = [];
+  let partial = false;
+  const vm = document.querySelector('#app').__vue__ = {
+    $options: { name: 'ScListing' },
+    getParams: () => ({ sids: '1', search_field: 'msku' }),
+    $get: async (path) => {
+      requests.push(path);
+      return { sellers: [{ sid: 1, name: 'Test' }] };
+    },
+    $gwPost: async (path, payload) => {
+      requests.push([path, payload.sids, payload.offset]);
+      const list = payload.offset ? [] : [{ store_id: 1, msku: 'DEMO', fulfillment_channel_type: 'FBA', status: 1 }];
+      return { code: 1, data: { total: partial ? 2 : 1, list } };
+    },
+  };
+  window.eval(fs.readFileSync(require.resolve('../lingxing-listing-test-diagnosis.user.js'), 'utf8'));
+  const api = window.__lxTestDiag;
+  t.after(() => { api.teardown(); window.close(); });
+  api.state.modalOpen = true;
+  await api.runDiagnosis();
+  assert.deepEqual(requests, ['/api/seller/getCountrySeller', ['/listing-api/api/product/showOnline', '1', 0]]);
+  assert.equal(api.state.summary.totalRows, 1);
+  const blocked = () => document.querySelector('[data-act="export-xlsx"]').disabled;
+  assert.equal(blocked(), false);
+  document.querySelector('[value="store_all"]').click();
+  assert.equal(blocked(), true);
+  partial = true;
+  await api.runDiagnosis();
+  assert.match(api.state.errorMsg, /全部 Listing/);
+  assert.equal(blocked(), true);
+  assert.equal(api.state.summary, null);
+  api.state.scope = 'filtered_all';
+  vm.getParams = () => null;
+  const count = requests.length;
+  await api.runDiagnosis();
+  assert.equal(requests.length, count);
+  assert.match(api.state.errorMsg, /页面筛选/);
+});
