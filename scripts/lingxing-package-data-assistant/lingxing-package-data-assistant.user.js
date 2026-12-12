@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FBA 包装数据维护助手
 // @namespace    crossborder-userscripts/lingxing-package-data-assistant
-// @version      0.1.5
+// @version      0.1.6
 // @description  从费用预估报告自动匹配领星已有配对关系，核对后维护包装尺寸和单品毛重
 // @match        https://erp.lingxing.com/erp/*
 // @run-at       document-idle
@@ -44,7 +44,7 @@ const { marketCode } = __require("identity.mjs");
 const { pendingProductIds, newBatch } = __require("journal.mjs");
 const { updateWorkbook, csvText, saveBlob } = __require("workbook.mjs");
 const { preflight, executeBatch, verifyBatch } = __require("execution.mjs");
-const APP_VERSION = '0.1.5';
+const APP_VERSION = '0.1.6';
 function validReportDate(date) { return /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(date)) && new Date(date + 'T00:00:00Z').toISOString().slice(0, 10) === date; }
 async function fileDigest(bytes, cryptoObject = crypto) {
   return [...new Uint8Array(await cryptoObject.subtle.digest('SHA-256', bytes))].map(n => n.toString(16).padStart(2, '0')).join('');
@@ -603,7 +603,7 @@ function reportFromRows(input, metadata = {}) {
   const index = Object.fromEntries(headers.map((h, i) => [h, i]));
   const records = input.slice(1).map(row => {
     const get = key => String(row.cells[index[key]] ?? '');
-    const record = { key: 'line-' + row.line, line: row.line, msku: get('sku'), asin: get('asin'), fnsku: get('fnsku'), market: get('amazon-store'), title: get('product-name'), raw: [get('longest-side'), get('median-side'), get('shortest-side'), get(weightFields[0])], dimensionUnit: get('unit-of-dimension'), weightUnit: get('unit-of-weight'), values: null, errors: [] };
+    const record = { key: 'line-' + row.line, line: row.line, msku: get('sku'), asin: get('asin'), fnsku: get('fnsku'), market: get('amazon-store'), title: get('product-name'), raw: [get('longest-side'), get('median-side'), get('shortest-side'), get(weightFields[0])], dimensionUnit: get('unit-of-dimension'), weightUnit: get('unit-of-weight'), values: null, errors: [], errorKind: '' };
     if (row.cells.length !== headers.length) record.errors.push('列数与表头不一致');
     if (!record.msku || record.msku !== record.msku.trim() || /^[+-]?\d+(?:\.\d+)?e[+-]?\d+$/i.test(record.msku)) record.errors.push('MSKU 为空、存在首尾空格或疑似被科学计数法改写');
     if (row.numericIdentity) record.errors.push('SKU / ASIN / FNSKU 被保存为数字，请改用亚马逊原始 TXT / CSV');
@@ -612,7 +612,10 @@ function reportFromRows(input, metadata = {}) {
     try {
       record.values = normalizePackage(record.raw, record.dimensionUnit, record.weightUnit);
       if (weightFields.length === 2 && get(weightFields[1]) !== get(weightFields[0])) record.errors.push('两列重量字段数值不同，请核对来源');
-    } catch (error) { record.errors.push(error.message); }
+    } catch (error) {
+      if (!record.errors.length && error.reason === 'incomplete') record.errorKind = 'incomplete';
+      record.errors.push(error.message);
+    }
     return record;
   });
   return { source: REPORT_SOURCE, headers, weightField: weightFields[0], ...metadata, rows: records };
@@ -709,7 +712,7 @@ function createPlan(report, store, listings, products, { mode = 'overwrite', dec
   for (const row of report.rows) {
     try {
       validateReportMarket(row, store);
-      if (row.errors.length) throw new Error(row.errors.join('；'));
+      if (row.errors.length) throw Object.assign(new Error(row.errors.join('；')), { reason: row.errorKind || 'invalid' });
       const binding = matchListing(row, store, listings);
       const raw = products.get(binding.productId);
       if (raw instanceof Error) throw raw;
@@ -822,7 +825,7 @@ function mountPackageUI(win, app) {
     return '<div class="product-art" style="color:#ad98c7" title="' + (url ? '商品图片' : '领星未提供商品图片') + '">' + icon('package') + (url ? '<img src="' + esc(url) + '" alt="' + esc(record.title) + '" decoding="async" referrerpolicy="no-referrer">' : '') + '</div>';
   }
   function display(value, i) { return value === undefined || value === null || value === '' ? '—' : Number.isFinite(Number(value)) ? Number(value).toFixed(i === 3 && String(value).split('.')[1]?.replace(/0+$/, '').length > 2 ? 4 : 2) : esc(value); }
-  function statusBadge(record) { const s = record.status; const tone = s.key === 'ready' ? 'ready' : ['same', 'skipped'].includes(s.key) ? 'same' : ['invalid', 'unpaired', 'identity'].includes(s.kind) ? 'danger' : 'warn'; const title = s.key === 'ready' ? s.kind === 'fill' ? '可补全' : '可更新' : s.key === 'same' ? '完全一致' : s.key === 'skipped' ? '已跳过' : ({ conflict: '来源冲突', box: '待确认箱规', existing: '已有值有差异', unpaired: '未配对', identity: '身份待核对', unknown: '结果待核实', unit: '规格单位待核对', market: '站点待核对' }[s.kind] || '报表异常'); return '<span class="badge ' + tone + '"><i class="dot"></i>' + title + '</span>'; }
+  function statusBadge(record) { const s = record.status; const tone = s.key === 'ready' ? 'ready' : ['same', 'skipped'].includes(s.key) ? 'same' : ['invalid', 'unpaired', 'identity'].includes(s.kind) ? 'danger' : 'warn'; const title = s.key === 'ready' ? s.kind === 'fill' ? '可补全' : '可更新' : s.key === 'same' ? '完全一致' : s.key === 'skipped' ? '已跳过' : ({ conflict: '来源冲突', box: '待确认箱规', existing: '已有值有差异', unpaired: '未配对', identity: '身份待核对', unknown: '结果待核实', unit: '规格单位待核对', market: '站点待核对', incomplete: '报告缺数据' }[s.kind] || '报表异常'); return '<span class="badge ' + tone + '"><i class="dot"></i>' + title + '</span>'; }
   function resultBadge(row) { return '<span class="badge ' + (row.status === 'success' ? 'success' : row.status === 'not_submitted' ? 'same' : 'warn') + '"><i class="dot"></i>' + (row.status === 'success' ? '核验通过' : row.status === 'not_submitted' ? '未提交' : ['prepared', 'submitted', 'verifying'].includes(row.status) && state.busy ? '待核验' : '结果待核实') + '</span>'; }
   function renderHeader() {
     const batch = state.view === 'result' ? state.currentBatch : null, data = source();
@@ -861,6 +864,7 @@ function mountPackageUI(win, app) {
     else if (kind === 'existing') { detail = '切换“按报告更新”，核对后勾选该商品。'; action = 'overwrite'; label = '切换模式'; }
     else if (kind === 'unpaired') detail = '在领星完成 Listing 与本地商品配对后，返回本批重新匹配。';
     else if (kind === 'unknown') { detail = '先检查商品现值和执行记录，不自动重复提交。'; action = 'history'; label = '查看记录'; }
+    else if (kind === 'incomplete') detail = '助手要求包装长、宽、高和单品毛重四项齐全且大于 0；无需修改原始报告，请回领星「产品管理」手动维护该商品，其余可更新商品不受影响。';
     else detail = '请核对报表原始行和领星资料后重新匹配。';
     return '<div class="issue-panel">' + icon('alert') + '<div><strong>' + esc(record.status.text) + '</strong><p>' + esc(detail) + '</p></div>' + (action ? '<button data-action="' + action + '">' + label + '</button>' : '') + '</div>';
   }
@@ -874,10 +878,15 @@ function mountPackageUI(win, app) {
       return;
     }
     const source = record.source || record.sources[0], proposed = ['ready', 'same'].includes(record.status.key), box = record.box;
+    const unqueried = !record.localSku && ['incomplete', 'invalid', 'market'].includes(record.status.kind);
+    const subText = record.localSku || (record.status.kind === 'unpaired' ? '未配对本地商品' : record.status.kind === 'identity' ? 'MSKU ' + (source.msku || '—') + ' · 身份待核对' : 'MSKU ' + (source.msku || '—') + ' · 未读取领星档案');
+    const pairBadge = record.localSku ? '<span class="badge ready">已有配对</span>' : unqueried ? '<span class="badge same">未查询</span>' : record.status.kind === 'unpaired' ? '<span class="badge danger">未配对</span>' : '<span class="badge danger">待处理</span>';
+    const pairLocalSku = record.localSku || (unqueried ? '未查询（跳过读取）' : '—');
+    const nextBlank = ['incomplete', 'invalid'].includes(record.status.kind) ? '无法更新' : '待确认';
     const fields = ['包装规格 · 长', '包装规格 · 宽', '包装规格 · 高', '单品毛重'];
-    const cells = fields.map((label, i) => '<tr><td>' + label + '</td><td>' + (box && Number(box.raw[i]) ? '<span class="cell-val">' + display(box.raw[i], i) + '</span><span class="unit">' + esc(box.units[i === 3 ? 1 : 0]) + '</span>' : '<span class="blank">未维护</span>') + '</td><td><span class="cell-val">' + esc(source.raw?.[i] || '—') + '</span><span class="unit">' + esc(i === 3 ? source.weightUnit : source.dimensionUnit) + '</span></td><td>' + (proposed && record.values ? display(record.values[i], i) + '<span class="unit">' + (i === 3 ? 'g' : 'cm') + '</span>' + (record.status.key === 'ready' ? '<span class="new-mark">' + (record.status.kind === 'fill' ? '补全' : '更新') + '</span>' : '') : '<span class="blank">待确认</span>') + '</td></tr>').join('');
+    const cells = fields.map((label, i) => '<tr><td>' + label + '</td><td>' + (box && Number(box.raw[i]) ? '<span class="cell-val">' + display(box.raw[i], i) + '</span><span class="unit">' + esc(box.units[i === 3 ? 1 : 0]) + '</span>' : '<span class="blank">' + (box ? '未维护' : record.product ? '待确认箱规' : '未读取') + '</span>') + '</td><td><span class="cell-val">' + esc(source.raw?.[i] || '—') + '</span><span class="unit">' + esc(i === 3 ? source.weightUnit : source.dimensionUnit) + '</span></td><td>' + (proposed && record.values ? display(record.values[i], i) + '<span class="unit">' + (i === 3 ? 'g' : 'cm') + '</span>' + (record.status.key === 'ready' ? '<span class="new-mark">' + (record.status.kind === 'fill' ? '补全' : '更新') + '</span>' : '') : '<span class="blank">' + nextBlank + '</span>') + '</td></tr>').join('');
     const num = state.records.indexOf(record) + 1;
-    $('main').innerHTML = '<div class="detail-top"><span class="eyebrow">商品差异预览</span><div class="detail-nav"><span>' + String(num).padStart(2, '0') + ' / ' + state.records.length + '</span><button data-action="prev" aria-label="上一个商品">' + icon('left') + '</button><button data-action="next" aria-label="下一个商品">' + icon('right') + '</button></div></div><div class="product">' + productArt(record) + '<div class="product-info"><h2>' + esc(record.title) + '</h2><p class="product-sub">' + esc(record.localSku || '待配对本地商品') + '</p><div class="identity"><span><span class="label">ASIN</span><span class="mono">' + esc(source.asin || '—') + '</span></span><span><span class="label">FNSKU</span><span class="mono">' + esc(source.fnsku || '—') + '</span></span></div></div>' + statusBadge(record) + '</div>' + issuePanel(record) + '<section class="diff-panel"><div class="section-heading"><h3>' + icon('compare') + '包装资料对比</h3><div class="mode-switch"><button data-mode="fill" class="' + (state.mode === 'fill' ? 'active' : '') + '">仅补全</button><button data-mode="overwrite" class="' + (state.mode === 'overwrite' ? 'active' : '') + '">按报告更新</button></div></div><table class="diff-table"><thead><tr><th>目标字段</th><th>领星当前值</th><th>亚马逊费用预估</th><th>本次更新后</th></tr></thead><tbody>' + cells + '</tbody></table><div class="diff-foot">' + icon('info') + '目标统一为 cm、g；四项成组更新<span class="foot-check">报告第 ' + source.line + ' 行' + (record.sources.length > 1 ? ' · 合并 ' + record.sources.length + ' 条来源' : '') + '</span></div></section><div class="detail-cards"><section class="mini-card"><div class="mini-title">' + icon('link') + '商品配对' + (record.localSku ? '<span class="badge ready">已有配对</span>' : '<span class="badge danger">待处理</span>') + '</div><div class="mapping-row"><span class="mapping-label">报告 MSKU</span><span class="mapping-value mono">' + esc(source.msku || '—') + '</span></div><div class="mapping-arrow">↓ 选定店铺的 Listing 配对关系</div><div class="mapping-row"><span class="mapping-label">本地 SKU</span><span class="mapping-value mono">' + esc(record.localSku || '—') + '</span></div></section><section class="mini-card"><div class="mini-title">' + icon('box') + '目标箱规<button class="text-btn" data-action="mapping" style="margin-left:auto;font-size:10px">查看字段映射</button></div><div class="box-name">' + esc(box?.title || '待确认') + ' <span class="tag">销售包装</span></div><p class="box-detail">库存单位：<strong>' + esc(record.product?.unit || '—') + '</strong><span style="margin:0 8px">|</span>仅维护包装三边与单品毛重</p><p class="box-detail">ERP 单品净重：<strong>' + (record.product ? display(record.product.netRaw, 3) + ' ' + esc(record.product.netUnit) : '—') + '</strong></p></section></div><div class="source-note">' + icon('file') + '<div><b>采用来源：亚马逊费用预估</b><span style="margin:0 9px">|</span>报告 ' + esc(state.report.reportDate) + '<span style="margin-left:12px">报告日期不代表仓库测量时间。</span></div></div>';
+    $('main').innerHTML = '<div class="detail-top"><span class="eyebrow">商品差异预览</span><div class="detail-nav"><span>' + String(num).padStart(2, '0') + ' / ' + state.records.length + '</span><button data-action="prev" aria-label="上一个商品">' + icon('left') + '</button><button data-action="next" aria-label="下一个商品">' + icon('right') + '</button></div></div><div class="product">' + productArt(record) + '<div class="product-info"><h2>' + esc(record.title) + '</h2><p class="product-sub">' + esc(subText) + '</p><div class="identity"><span><span class="label">ASIN</span><span class="mono">' + esc(source.asin || '—') + '</span></span><span><span class="label">FNSKU</span><span class="mono">' + esc(source.fnsku || '—') + '</span></span></div></div>' + statusBadge(record) + '</div>' + issuePanel(record) + '<section class="diff-panel"><div class="section-heading"><h3>' + icon('compare') + '包装资料对比</h3><div class="mode-switch"><button data-mode="fill" class="' + (state.mode === 'fill' ? 'active' : '') + '">仅补全</button><button data-mode="overwrite" class="' + (state.mode === 'overwrite' ? 'active' : '') + '">按报告更新</button></div></div><table class="diff-table"><thead><tr><th>目标字段</th><th>领星当前值</th><th>亚马逊费用预估</th><th>本次更新后</th></tr></thead><tbody>' + cells + '</tbody></table><div class="diff-foot">' + icon('info') + '目标统一为 cm、g；四项成组更新<span class="foot-check">报告第 ' + source.line + ' 行' + (record.sources.length > 1 ? ' · 合并 ' + record.sources.length + ' 条来源' : '') + '</span></div></section><div class="detail-cards"><section class="mini-card"><div class="mini-title">' + icon('link') + '商品配对' + pairBadge + '</div><div class="mapping-row"><span class="mapping-label">报告 MSKU</span><span class="mapping-value mono">' + esc(source.msku || '—') + '</span></div><div class="mapping-arrow">↓ 选定店铺的 Listing 配对关系</div><div class="mapping-row"><span class="mapping-label">本地 SKU</span><span class="mapping-value mono">' + esc(pairLocalSku) + '</span></div></section><section class="mini-card"><div class="mini-title">' + icon('box') + '目标箱规<button class="text-btn" data-action="mapping" style="margin-left:auto;font-size:10px">查看字段映射</button></div><div class="box-name">' + esc(box?.title || (record.product ? '待确认' : '未读取')) + ' <span class="tag">销售包装</span></div><p class="box-detail">库存单位：<strong>' + esc(record.product?.unit || '—') + '</strong><span style="margin:0 8px">|</span>仅维护包装三边与单品毛重</p><p class="box-detail">ERP 单品净重：<strong>' + (record.product ? display(record.product.netRaw, 3) + ' ' + esc(record.product.netUnit) : '—') + '</strong></p></section></div><div class="source-note">' + icon('file') + '<div><b>采用来源：亚马逊费用预估</b><span style="margin:0 9px">|</span>报告 ' + esc(state.report.reportDate) + '<span style="margin-left:12px">报告日期不代表仓库测量时间。</span></div></div>';
     const image = $('main').querySelector('.product-art img');
     image?.addEventListener('error', () => { image.parentElement.title = '商品图片加载失败'; image.remove(); }, { once: true });
   }
@@ -997,7 +1006,10 @@ Object.assign(__exports,{escapeHTML,mountPackageUI});
 },
 "units.mjs":(__exports,__require)=>{
 const PACKAGE_FIELDS = ['length', 'width', 'height', 'weight'];
+const PACKAGE_LABELS = ['包装长', '包装宽', '包装高', '单品毛重'];
 const PACKAGE_UNITS = ['cm', 'cm', 'cm', 'g'];
+const MISSING_TOKENS = new Set(['', '-', '--', '---', 'n/a', 'na', 'null']);
+function isMissingPackageValue(value) { return MISSING_TOKENS.has(String(value ?? '').trim().toLowerCase()); }
 const UNIT_FACTORS = {
   cm: ['length', '1'], mm: ['length', '0.1'], m: ['length', '100'],
   centimeter: ['length', '1'], centimeters: ['length', '1'], centimetre: ['length', '1'], centimetres: ['length', '1'],
@@ -1036,6 +1048,24 @@ function convertValue(value, unit, kind, places) {
 }
 function normalizePackage(raw, dimensionUnit, weightUnit) {
   if (!Array.isArray(raw) || raw.length !== 4) throw new Error('需要一组完整的包装三边和重量');
+  const missing = [], zeros = [], bad = [];
+  raw.forEach((v, i) => {
+    const text = String(v ?? '').trim();
+    if (isMissingPackageValue(text)) missing.push({ i, text });
+    else if (!/^\d{1,12}(?:\.\d{1,12})?$/.test(text)) bad.push(i);
+    else if (/^0+(?:\.0+)?$/.test(text)) zeros.push(i);
+  });
+  if (bad.length) throw new Error('亚马逊报告中' + bad.map(i => PACKAGE_LABELS[i]).join('、') + '数值格式无效，请核对原始报告');
+  if (missing.length || zeros.length) {
+    const parts = [];
+    if (missing.length) {
+      const tokens = [...new Set(missing.map(m => m.text))];
+      const detail = tokens.length === 1 ? (tokens[0] ? '（当前为 ' + tokens[0] + '）' : '（为空）') : '';
+      parts.push('缺少' + missing.map(m => PACKAGE_LABELS[m.i]).join('、') + detail);
+    }
+    if (zeros.length) parts.push((missing.length ? '' : '中') + zeros.map(i => PACKAGE_LABELS[i]).join('、') + '为 0');
+    throw Object.assign(new Error('亚马逊报告' + parts.join('，') + '，无法自动更新'), { reason: 'incomplete' });
+  }
   const dimensions = raw.slice(0, 3).map(v => convertValue(v, dimensionUnit, 'length', 2));
   if (Number(dimensions[0]) < Number(dimensions[1]) || Number(dimensions[1]) < Number(dimensions[2])) throw new Error('报表的长边、中边、短边顺序不正确');
   return [...dimensions, convertValue(raw[3], weightUnit, 'weight', 4)];
@@ -1049,7 +1079,7 @@ function samePackage(a, b) {
 }
 function emptyPackage(values) { return Array.isArray(values) && values.length === 4 && values.every(v => String(v ?? '').trim() === '' || /^0+(?:\.0+)?$/.test(String(v))); }
 
-Object.assign(__exports,{PACKAGE_FIELDS,PACKAGE_UNITS,decimalParts,canonicalUnit,convertValue,normalizePackage,compareDecimal,samePackage,emptyPackage});
+Object.assign(__exports,{PACKAGE_FIELDS,PACKAGE_LABELS,PACKAGE_UNITS,isMissingPackageValue,decimalParts,canonicalUnit,convertValue,normalizePackage,compareDecimal,samePackage,emptyPackage});
 },
 "workbook.mjs":(__exports,__require)=>{
 const UPDATE_COLUMNS = ['*SKU', '单品毛重', '单品毛重单位', '包装规格长', '包装规格宽', '包装规格高', '包装规格单位'];

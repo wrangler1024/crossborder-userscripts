@@ -107,6 +107,21 @@ test('account invalidation closes and empties old dialogs and clears retained re
   assert.equal(app.state.products.size, 0); assert.deepEqual(app.state.listings, []); assert.equal(app.state.storeId, ''); assert.equal(app.state.reportDate, '');
   assert.equal(ui.root.getElementById('reportDate').value, ''); assert.equal(ui.root.querySelector('button[data-action=confirm]').disabled, true); dom.window.close();
 });
+test('incomplete report rows explain missing fields, guide manual ERP entry and avoid false unpaired labels', async () => {
+  const client = testClient(), original = client.listings; let queried;
+  client.listings = async (store, mskus) => { queried = mskus; return original(store, mskus); };
+  const { app, ui, dom } = setup({ client }); await app.initialize();
+  const rows = [HEADERS, ['AMZ-001', 'B0TEST0001', 'X0TEST0001', 'UK', 'Ready Item', '15', '10', '3', 'cm', '90', 'g'], ['AMZ-MISSING', 'B0TEST0002', 'X0TEST0002', 'UK', 'Light Item', '5.0', '3.0', '0.99', 'centimeters', '--', 'grams']];
+  await app.importReport(new File([rows.map(r => r.join('\t')).join('\n')], 'FeePreview.csv'), STORE.id, '2026-12-12');
+  assert.deepEqual(queried, ['AMZ-001']); assert.equal(app.state.checked.size, 1);
+  const missing = app.state.records.find(r => r.status.kind === 'incomplete'); assert.ok(missing);
+  ui.root.querySelector('[data-row="' + missing.id + '"]').click();
+  const mainText = ui.root.getElementById('main').textContent;
+  assert.match(mainText, /报告缺数据/); assert.match(mainText, /亚马逊报告缺少单品毛重（当前为 --），无法自动更新/);
+  assert.match(mainText, /回领星「产品管理」手动维护/); assert.match(mainText, /未读取领星档案/);
+  assert.match(mainText, /未查询（跳过读取）/); assert.match(mainText, /无法更新/);
+  assert.doesNotMatch(mainText, /待配对本地商品|请输入有效的十进制数值|未维护/); dom.window.close();
+});
 test('late journal responses cannot restore a previous account batch after invalidation', async () => {
   const journal = memoryJournal(), { app, ui, dom } = setup({ journal }); await app.initialize(); await app.importReport(file(), STORE.id, '2026-11-01');
   let finishList; journal.list = () => new Promise(resolve => { finishList = resolve; });

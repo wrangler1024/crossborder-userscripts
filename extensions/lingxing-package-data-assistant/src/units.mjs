@@ -1,5 +1,8 @@
 export const PACKAGE_FIELDS = ['length', 'width', 'height', 'weight'];
+export const PACKAGE_LABELS = ['包装长', '包装宽', '包装高', '单品毛重'];
 export const PACKAGE_UNITS = ['cm', 'cm', 'cm', 'g'];
+const MISSING_TOKENS = new Set(['', '-', '--', '---', 'n/a', 'na', 'null']);
+export function isMissingPackageValue(value) { return MISSING_TOKENS.has(String(value ?? '').trim().toLowerCase()); }
 const UNIT_FACTORS = {
   cm: ['length', '1'], mm: ['length', '0.1'], m: ['length', '100'],
   centimeter: ['length', '1'], centimeters: ['length', '1'], centimetre: ['length', '1'], centimetres: ['length', '1'],
@@ -38,6 +41,24 @@ export function convertValue(value, unit, kind, places) {
 }
 export function normalizePackage(raw, dimensionUnit, weightUnit) {
   if (!Array.isArray(raw) || raw.length !== 4) throw new Error('需要一组完整的包装三边和重量');
+  const missing = [], zeros = [], bad = [];
+  raw.forEach((v, i) => {
+    const text = String(v ?? '').trim();
+    if (isMissingPackageValue(text)) missing.push({ i, text });
+    else if (!/^\d{1,12}(?:\.\d{1,12})?$/.test(text)) bad.push(i);
+    else if (/^0+(?:\.0+)?$/.test(text)) zeros.push(i);
+  });
+  if (bad.length) throw new Error('亚马逊报告中' + bad.map(i => PACKAGE_LABELS[i]).join('、') + '数值格式无效，请核对原始报告');
+  if (missing.length || zeros.length) {
+    const parts = [];
+    if (missing.length) {
+      const tokens = [...new Set(missing.map(m => m.text))];
+      const detail = tokens.length === 1 ? (tokens[0] ? '（当前为 ' + tokens[0] + '）' : '（为空）') : '';
+      parts.push('缺少' + missing.map(m => PACKAGE_LABELS[m.i]).join('、') + detail);
+    }
+    if (zeros.length) parts.push((missing.length ? '' : '中') + zeros.map(i => PACKAGE_LABELS[i]).join('、') + '为 0');
+    throw Object.assign(new Error('亚马逊报告' + parts.join('，') + '，无法自动更新'), { reason: 'incomplete' });
+  }
   const dimensions = raw.slice(0, 3).map(v => convertValue(v, dimensionUnit, 'length', 2));
   if (Number(dimensions[0]) < Number(dimensions[1]) || Number(dimensions[1]) < Number(dimensions[2])) throw new Error('报表的长边、中边、短边顺序不正确');
   return [...dimensions, convertValue(raw[3], weightUnit, 'weight', 4)];

@@ -59,6 +59,18 @@ test('invalid weight, missing values and unknown units remain visible error rows
   for (const weight of ['', '--', '0', '-5', '1e3', '=2+2']) { const row = reportRows([['AMZ-001', 'B0TEST0001', '', 'UK', '', '15', '10', '3', 'cm', weight, 'g']]).rows[0]; assert.ok(row.errors.length, weight); assert.equal(row.values, null); }
   assert.ok(reportRows([['AMZ-001', 'B0TEST0001', '', 'UK', '', '15', '10', '3', 'furlong', '10', 'g']]).rows[0].errors.length);
 });
+test('missing or zero report package fields name the affected columns and classify as incomplete unless combined with format or identity errors', () => {
+  const dash = reportRows([['AMZ-001', 'B0TEST0001', '', 'CA', '', '5.0', '3.0', '0.99', 'centimeters', '--', 'grams']]).rows[0];
+  assert.equal(dash.errorKind, 'incomplete'); assert.equal(dash.errors[0], '亚马逊报告缺少单品毛重（当前为 --），无法自动更新');
+  const empty = reportRows([['AMZ-001', 'B0TEST0001', '', 'CA', '', '5.0', '3.0', '0.99', 'centimeters', '', '--']]).rows[0];
+  assert.equal(empty.errorKind, 'incomplete'); assert.equal(empty.errors[0], '亚马逊报告缺少单品毛重（为空），无法自动更新');
+  const zero = reportRows([['AMZ-001', 'B0TEST0001', '', 'CA', '', '5.0', '3.0', '0.99', 'centimeters', '0', 'grams']]).rows[0];
+  assert.equal(zero.errorKind, 'incomplete'); assert.equal(zero.errors[0], '亚马逊报告中单品毛重为 0，无法自动更新');
+  const mixedBad = reportRows([['AMZ-001', 'B0TEST0001', '', 'CA', '', '5.0', '3.0', '-1', 'centimeters', '--', 'grams']]).rows[0];
+  assert.equal(mixedBad.errorKind, ''); assert.match(mixedBad.errors[0], /包装高数值格式无效/);
+  const mixedIdentity = reportRows([['AMZ-001', 'bad', '', 'CA', '', '5.0', '3.0', '0.99', 'centimeters', '--', 'grams']]).rows[0];
+  assert.equal(mixedIdentity.errorKind, ''); assert.equal(mixedIdentity.errors.length, 2);
+});
 test('both documented fee-preview weight header spellings are supported, conflicting columns are blocked', () => {
   const r = reportFromRows([{ cells: HEADERS.map(h => h === 'item-package-weight' ? 'item-weight' : h), line: 1 }, { cells: ['AMZ-001', 'B0TEST0001', '', 'UK', '', '15', '10', '3', 'cm', '90', 'g'], line: 2 }]); assert.equal(r.weightField, 'item-weight'); assert.equal(r.rows[0].errors.length, 0);
   const both = reportFromRows([{ cells: [...HEADERS, 'item-weight'], line: 1 }, { cells: ['AMZ-001', 'B0TEST0001', '', 'UK', '', '15', '10', '3', 'cm', '90', 'g', '95'], line: 2 }]); assert.match(both.rows[0].errors[0], /重量字段/);

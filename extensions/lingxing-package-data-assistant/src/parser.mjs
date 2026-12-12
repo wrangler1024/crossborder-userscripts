@@ -42,7 +42,7 @@ export function reportFromRows(input, metadata = {}) {
   const index = Object.fromEntries(headers.map((h, i) => [h, i]));
   const records = input.slice(1).map(row => {
     const get = key => String(row.cells[index[key]] ?? '');
-    const record = { key: 'line-' + row.line, line: row.line, msku: get('sku'), asin: get('asin'), fnsku: get('fnsku'), market: get('amazon-store'), title: get('product-name'), raw: [get('longest-side'), get('median-side'), get('shortest-side'), get(weightFields[0])], dimensionUnit: get('unit-of-dimension'), weightUnit: get('unit-of-weight'), values: null, errors: [] };
+    const record = { key: 'line-' + row.line, line: row.line, msku: get('sku'), asin: get('asin'), fnsku: get('fnsku'), market: get('amazon-store'), title: get('product-name'), raw: [get('longest-side'), get('median-side'), get('shortest-side'), get(weightFields[0])], dimensionUnit: get('unit-of-dimension'), weightUnit: get('unit-of-weight'), values: null, errors: [], errorKind: '' };
     if (row.cells.length !== headers.length) record.errors.push('列数与表头不一致');
     if (!record.msku || record.msku !== record.msku.trim() || /^[+-]?\d+(?:\.\d+)?e[+-]?\d+$/i.test(record.msku)) record.errors.push('MSKU 为空、存在首尾空格或疑似被科学计数法改写');
     if (row.numericIdentity) record.errors.push('SKU / ASIN / FNSKU 被保存为数字，请改用亚马逊原始 TXT / CSV');
@@ -51,7 +51,10 @@ export function reportFromRows(input, metadata = {}) {
     try {
       record.values = normalizePackage(record.raw, record.dimensionUnit, record.weightUnit);
       if (weightFields.length === 2 && get(weightFields[1]) !== get(weightFields[0])) record.errors.push('两列重量字段数值不同，请核对来源');
-    } catch (error) { record.errors.push(error.message); }
+    } catch (error) {
+      if (!record.errors.length && error.reason === 'incomplete') record.errorKind = 'incomplete';
+      record.errors.push(error.message);
+    }
     return record;
   });
   return { source: REPORT_SOURCE, headers, weightField: weightFields[0], ...metadata, rows: records };
