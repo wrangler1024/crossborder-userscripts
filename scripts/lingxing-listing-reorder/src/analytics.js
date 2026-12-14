@@ -71,6 +71,7 @@ const categories={
   unlinked:['采购行缺计划或归属冲突','核对没有计划号的采购行或冲突记录。'],
   shared:['组件共用或关系不明','查实际消耗去向，避免一笔采购同时计给多个组合。'],
   orphan:['完成计划缺有效采购单','查看原单是否作废、重开或未关联。'],
+  cancelledOrder:['交易取消但采购单仍有效','核对交易取消原因、采购单状态及是否已重下单。'],
   cancelled:['交易取消但已入库','对照供应商交易、收货和退货出库。'],
   partial:['部分组件全退','核对换货或重买后能否配齐原组合。'],
   history:['缺同店有效首批','核对其他店铺的采购、换标、加工与整批退货情况。'],
@@ -87,6 +88,7 @@ function reasonCode(row) {
   if(/归属不唯一|不可见|对应单据不可确认/.test(s))return 'unlinked';
   if(/共用|配比未核实/.test(s))return 'shared';
   if(/计划缺有效/.test(s))return 'orphan';
+  if(/交易取消但采购单仍有效/.test(s))return 'cancelledOrder';
   if(/取消/.test(s))return 'cancelled';
   if(/部分明细全退/.test(s))return 'partial';
   if(/首批/.test(s))return 'history';

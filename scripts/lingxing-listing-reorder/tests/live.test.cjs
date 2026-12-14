@@ -150,3 +150,14 @@ test('真实模式使用 Listing 参数，其他数据源只允许核实过的�
   button.click();await Promise.resolve();assert.equal(typeof release,'function');panel().querySelector('[data-act=close]').click();release(response([]));await wait();
   assert.equal(doc.querySelector('#lx-reorder-dialog'),null);
 });
+test('交易取消而采购仍有效，无论是否已经入库都不确认返单，待到货仍正常统计',()=>{
+  const {reasonCode}=require(file);
+  for(const [sub,received,reason] of [['交易取消',0,'cancelledOrder'],['交易取消',20,'cancelled'],['待到货',0,'']]){
+    const d=dataset();add(d,1);add(d,10,{orderStatus:2,sub,received});
+    const x=stats(d);
+    assert.equal(x.pending,!!reason);
+    assert.equal(reasonCode(x),reason);
+    assert.equal(x.count,reason?0:1);
+    assert.equal(x.pieces,reason?0:20);
+  }
+});

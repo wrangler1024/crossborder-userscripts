@@ -68,7 +68,7 @@ function reconcile(snapshot) {
         issues.push('看板与采购单明细未完整匹配');
       if([i.count,i.returned,i.received].includes(null)||!(p?.qty>0)||!i.count) issues.push('数量字段不完整');
       if(p && p.status!==-2) issues.push('采购计划未完成');
-      if(o.sub.includes('取消') && i.received>0) issues.push('交易取消但已有入库');
+      if(o.sub.includes('取消')) issues.push(i.received>0?'交易取消但已有入库':'交易取消但采购单仍有效');
       if(i.received>0 && !b?.receipt) issues.push('缺首次收货日');
       if(p && target && p.pid && p.pid!==target.pid) issues.push('计划与商品档案不一致');
       if(issues.length) {
