@@ -6,6 +6,7 @@
 
 | 组件 | 权威源与输出方向 | 验证入口 |
 |---|---|---|
+| 领星 ERP Listing 返单分析助手 | `scripts/lingxing-listing-reorder/` 内的 `src/` 和 `build.mjs` 生成同目录的油猴脚本 | 在该目录先运行 `node --test tests/*.cjs` 检查已提交产物，再运行 `node build.mjs` 与 `git diff --exit-code -- .` |
 | 深孚 ERP 可发货预览 | `extensions/lingxing-ship-ready-preview/` 的 manifest、JS 和 CSS → 同源油猴、更新元信息及原生 ZIP | `python3 scripts/lingxing-ship-ready-preview/build.py --check`；去掉 `--check` 生成产物 |
 | 领星广告创建助手 | `extensions/lingxing-ads-assistant/` 的 `src/`、`extension/`、空白模板及 vendor → 本模块 `dist/extension/`、本地扩展包，以及 `scripts/lingxing-ads-assistant/` 生成油猴和元信息 | 先 `npm ci --prefix extensions/lingxing-ads-assistant`；`npm run check:lingxing-ads:userscript`、`npm run test:lingxing-ads`、`npm run release:lingxing-ads` |
 | FBA 包装数据维护助手 | `extensions/lingxing-package-data-assistant/src/`、`extension/`、固定 vendor → 本模块 `dist/extension/`、可重复构建的 ZIP，以及 `scripts/lingxing-package-data-assistant/` 生成油猴和更新元信息；油猴跟随 main 自动检查更新，原生扩展手动升级 | `npm ci --prefix extensions/lingxing-package-data-assistant`；`npm run check:lingxing-package-data` |
