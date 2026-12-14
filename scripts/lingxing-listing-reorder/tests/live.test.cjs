@@ -161,3 +161,12 @@ test('交易取消而采购仍有效，无论是否已经入库都不确认返�
     assert.equal(x.pieces,reason?0:20);
   }
 });
+test('取消交易已整批退清时保留其他有效批次，部分退货仍待核',()=>{
+  for(const returned of [20,10]){
+    const d=dataset();add(d,1);add(d,10,{orderStatus:9,sub:'交易取消',received:0,returned});add(d,20);
+    const x=stats(d);
+    assert.equal(x.pending,returned!==20);
+    assert.equal(x.count,1);
+    if(returned===20)assert.ok(x.events.some(e=>e.fullReturn&&e.status==='skip'));
+  }
+});

@@ -809,6 +809,7 @@ function reconcile(snapshot) {
   const warn=(row,msg)=>row.warnings.add(msg);
   const candidateMap=new Map();
   const assigned=new Set();
+  const fullyReturned=i=>i.count>0&&i.returned===i.count&&i.received===0;
   function group(row,p,o,i,b,derived,proof=null) {
     const k=proof&&!proof.direct?'assembly:'+proof.group:derived?'components:'+o.po:'plan:'+p.plan;
     let g=row.groups.get(k);
@@ -845,7 +846,7 @@ function reconcile(snapshot) {
         issues.push('看板与采购单明细未完整匹配');
       if([i.count,i.returned,i.received].includes(null)||!(p?.qty>0)||!i.count) issues.push('数量字段不完整');
       if(p && p.status!==-2) issues.push('采购计划未完成');
-      if(o.sub.includes('取消')) issues.push(i.received>0?'交易取消但已有入库':'交易取消但采购单仍有效');
+      if(o.sub.includes('取消')&&!fullyReturned(i)) issues.push(i.received>0?'交易取消但已有入库':'交易取消但采购单仍有效');
       if(i.received>0 && !b?.receipt) issues.push('缺首次收货日');
       if(p && target && p.pid && p.pid!==target.pid) issues.push('计划与商品档案不一致');
       if(issues.length) {
@@ -920,7 +921,7 @@ function reconcile(snapshot) {
           row.traced=true;
         }
       }
-      if(!valid.length && lines.every(({i})=>i.count>0&&i.returned===i.count&&i.received===0)) {
+      if(!valid.length && lines.every(({i})=>fullyReturned(i))) {
         e.status='skip';e.fullReturn=true;e.reason='整批全退，不计入有效批次';
       }
       else if(valid.length!==lines.length) {e.status='check';e.reason='部分明细全退，需核对是否重买';}
