@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 FBA 售价试算
 // @namespace    crossborder-userscripts/lingxing-clearance-price
-// @version      0.2.9
+// @version      0.2.10
 // @description  在领星 Listing 按实际在库成本试算 FBA 清货保本价、回款价和新品售价
 // @author       Samforo
 // @homepageURL  https://github.com/wrangler1024/crossborder-userscripts/tree/main/scripts/lingxing-clearance-price
@@ -849,8 +849,17 @@
     };
   }
 
+  function findListingTrialComponent(root) {
+    // Vue can expose the dialog's transition wrapper on the root element.
+    let vm = root.__vue__;
+    while (vm && vm.$options?.name !== 'TrialAddPage') {
+      vm = vm.$parent;
+    }
+    return vm?.beFrom === 'Listing' ? vm : undefined;
+  }
+
   if (typeof module === 'object' && module.exports) {
-    module.exports = { clearanceProfiles, newProductProfiles, stockCosts, recoveryCosts, lotsFromLedger, commissionPolicy, quote, waitForProduct, isClearanceTemplate, isRateSourceOption, resultFingerprint };
+    module.exports = { clearanceProfiles, newProductProfiles, stockCosts, recoveryCosts, lotsFromLedger, commissionPolicy, quote, waitForProduct, isClearanceTemplate, isRateSourceOption, resultFingerprint, findListingTrialComponent };
     return;
   }
 
@@ -865,8 +874,8 @@
     }
     if (location.pathname !== '/erp/listing') return;
     for (const root of document.querySelectorAll('.trial-root')) {
-      const vm = root.__vue__;
-      if (vm?.$options?.name !== 'TrialAddPage' || vm.beFrom !== 'Listing' || bindings.get(vm)?.root === root) continue;
+      const vm = findListingTrialComponent(root);
+      if (!vm || bindings.get(vm)?.root === root) continue;
       bindings.get(vm)?.stop();
       bindings.set(vm, { root, stop: attach(root, vm) });
     }

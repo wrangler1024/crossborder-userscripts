@@ -1,6 +1,18 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { clearanceProfiles, newProductProfiles, stockCosts, recoveryCosts, lotsFromLedger, commissionPolicy, quote, waitForProduct, isClearanceTemplate, isRateSourceOption, resultFingerprint } = require('./lingxing-clearance-price.user.js');
+const { clearanceProfiles, newProductProfiles, stockCosts, recoveryCosts, lotsFromLedger, commissionPolicy, quote, waitForProduct, isClearanceTemplate, isRateSourceOption, resultFingerprint, findListingTrialComponent } = require('./lingxing-clearance-price.user.js');
+
+test('locates the Listing calculator behind the dialog transition wrapper', () => {
+  const trial = { $options: { name: 'TrialAddPage' }, beFrom: 'Listing' };
+  const dialog = { $options: { name: 'ElDialog' }, $parent: trial };
+  const transition = { $options: { name: 'transition' }, $parent: dialog };
+
+  assert.equal(findListingTrialComponent({ __vue__: transition }), trial);
+  assert.equal(findListingTrialComponent({ __vue__: trial }), trial);
+  assert.equal(findListingTrialComponent({ __vue__: { ...trial, beFrom: 'Tool' } }), undefined);
+  assert.equal(findListingTrialComponent({ __vue__: { $options: { name: 'ElDialog' } } }), undefined);
+  assert.equal(findListingTrialComponent({}), undefined);
+});
 
 const target = { sid: 34, mid: 2, msku: 'BELT-01', fnsku: 'XTEST00001' };
 const belt = { market: 'CA', currency: 'CAD', productType: 'APPAREL_BELT', categories: ['Clothing, Shoes & Accessories'] };
