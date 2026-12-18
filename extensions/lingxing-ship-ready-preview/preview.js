@@ -9,6 +9,8 @@
   const dialogId = "sf-ship-ready";
   const requestSize = 500;
   const productBatchSize = 300;
+  const pendingPlanBatchSize = 50;
+  const pendingPlanExpandConcurrency = 4;
   const displaySize = 25;
   const planSelectionKey = "sf-ship-ready-new-fba-plan";
   const planPath = "/erp/msupply/createShipmentPlan";
@@ -190,8 +192,18 @@
     ownerControl.append(ownerToggle, ownerMenu);
     const refresh = button("刷新", () => load(view), "secondary");
     controls.append(query, typeControl, shop, ownerControl, refresh);
+    const statusBar = element("div", undefined, "toolbar-status");
     const status = element("p", "", "status");
     status.setAttribute("role", "status");
+    const deductPlans = element("input");
+    deductPlans.type = "checkbox";
+    deductPlans.checked = true;
+    deductPlans.disabled = true;
+    deductPlans.addEventListener("change", () => applyActiveView(view));
+    const deductPlansLabel = element("label", undefined, "deduct-plans");
+    deductPlansLabel.title = "按当前账号可见的「待处理且未锁库存」FBA 发货计划扣减可发量；同 SKU 新到货时仅保留剩余数量。";
+    deductPlansLabel.append(deductPlans, "扣除待处理发货计划");
+    statusBar.append(status, deductPlansLabel);
     const contents = element("section", undefined, "results");
     contents.setAttribute("aria-label", "可发货成品列表");
     contents.tabIndex = 0;
@@ -214,11 +226,11 @@
     create.disabled = true;
     selection.append(selectAllLabel, selectedCount, create);
     footer.append(selection, pagination);
-    dialog.append(header, controls, status, contents, footer);
+    dialog.append(header, controls, statusBar, contents, footer);
     document.body.append(dialog);
 
     view = {
-      warehouse, scope, query, type, clearType, shop, refresh, status, contents, pagination, pageNumber, previous, next,
+      warehouse, scope, query, type, clearType, shop, refresh, status, deductPlans, contents, pagination, pageNumber, previous, next,
       selectAll, selectedCount, create, selected: new Set(), owners, ownerToggle, ownerOptions, clearOwners, page: 1
     };
     const resetPage = () => {
@@ -576,12 +588,466 @@
     return result;
   }
 
+  function normalizePendingPlanRow(row, batch) {
+    if (!row || Number(row.status) !== 5 || Number(row.lock_status) !== 1 || Number(row.is_relate_list) === 1) return null;
+    const quantity = stockNumber(row.shipment_plan_quantity);
+    const sku = String(row.sku ?? "").trim();
+    const warehouseId = String(row.wid ?? "").trim();
+    if (!sku || !warehouseId || !Number.isFinite(quantity) || quantity <= 0) return null;
+    return {
+      ispId: String(row.isp_id ?? ""),
+      orderSn: String(row.order_sn ?? ""),
+      batchSeq: String(row.seq || batch?.seq || ""),
+      warehouseId,
+      storeId: String(row.sid || "0"),
+      productId: String(row.product_id ?? ""),
+      sku,
+      msku: String(row.msku ?? ""),
+      fnsku: String(row.fnsku ?? ""),
+      isCombo: Number(row.is_combo) === 1,
+      quantity,
+      createUser: String(row.create_user || batch?.create_user || "")
+    };
+  }
+
+  function parseIdSet(value) {
+    return new Set(String(value ?? "").split(",").map(part => part.trim()).filter(Boolean));
+  }
+
+  function filterScopedPendingPlans(pendingPlans, selectedWids, selectedStores) {
+    const widSet = selectedWids instanceof Set ? selectedWids : parseIdSet(selectedWids);
+    const storeSet = selectedStores instanceof Set ? selectedStores : parseIdSet(selectedStores);
+    return (pendingPlans || []).filter(plan => (
+      (!widSet.size || widSet.has(plan.warehouseId)) &&
+      (!storeSet.size || storeSet.has(plan.storeId))
+    ));
+  }
+
+  function planMatchesStockBinding(row, plan) {
+    const fnskus = (row.fnsku || row.inventoryFnsku || "").split("、").filter(Boolean);
+    const mskus = (row.msku || "").split("、").filter(Boolean);
+    const fnskuOk = !fnskus.length || (plan.fnsku && fnskus.includes(plan.fnsku));
+    const mskuOk = !mskus.length || (plan.msku && mskus.includes(plan.msku));
+    return fnskuOk && mskuOk;
+  }
+
+  function stockHasBinding(row) {
+    return Boolean((row.fnsku || row.inventoryFnsku || "").trim() || (row.msku || "").trim());
+  }
+
+  function recordBatchQuantity(batchesMap, batchSeq, quantity) {
+    const key = batchSeq || "待处理计划";
+    batchesMap.set(key, (batchesMap.get(key) || 0) + quantity);
+  }
+
+  function serializeBatches(batchesMap) {
+    return Array.from(batchesMap.entries(), ([seq, quantity]) => ({ seq, quantity }));
+  }
+
+  function formatBatchSummary(batches) {
+    if (!batches?.length) return { short: "", full: "" };
+    const full = batches.map(({ seq, quantity }) => seq + "（" + number.format(quantity) + "）").join("、");
+    const short = batches.length === 1 ? batches[0].seq : batches[0].seq + " 等 " + batches.length + " 批";
+    return { short, full };
+  }
+
+  function warehouseBuildableSetsMap(materials, details) {
+    const byWarehouse = new Map();
+    const seen = new Set();
+    for (const material of materials) {
+      if (material.quantity <= 0) continue;
+      const parents = details.get(material.productId)?.parentIds;
+      if (!parents?.length) continue;
+      const rowKey = JSON.stringify([material.warehouseId, material.productId, material.stockRowId]);
+      if (material.stockRowId && seen.has(rowKey)) continue;
+      seen.add(rowKey);
+      if (!byWarehouse.has(material.warehouseId)) {
+        byWarehouse.set(material.warehouseId, { quantities: new Map(), parents: new Set() });
+      }
+      const pool = byWarehouse.get(material.warehouseId);
+      pool.quantities.set(material.productId, (pool.quantities.get(material.productId) || 0) + material.quantity);
+      for (const id of parents) pool.parents.add(id);
+    }
+    const sets = new Map();
+    for (const [warehouseId, { quantities, parents }] of byWarehouse) {
+      for (const id of parents) {
+        const definition = details.get(id);
+        if (definition?.type !== "combo") continue;
+        sets.set(warehouseId + "/" + id, buildableSets(definition, quantities));
+      }
+    }
+    return sets;
+  }
+
+  function buildResultsFromStock({ items, materialStock, details, parentDetails, limits, rawLimits, amazonStores, parentFilters, planMetaBySku, componentReserveBySku }) {
+    const materials = materialStock.filter(item => item.quantity > 0);
+    const pools = parentFilters ? assemblyPools(materials, details) : new Map();
+    const derived = [];
+    const nativeSets = new Map(items.filter(item => item.combo).map(item => [stockOwnerKey(item), 0]));
+    const activeParentDetails = parentDetails || details;
+    for (const { material, quantities, parents: ids } of pools.values()) {
+      for (const id of ids) {
+        const definition = activeParentDetails.get(id);
+        if (definition?.type !== "combo") continue;
+        const sets = buildableSets(definition, quantities);
+        const key = stockOwnerKey({ warehouseId: material.warehouseId, storeId: material.storeId, productId: id });
+        if (nativeSets.has(key)) {
+          nativeSets.set(key, nativeSets.get(key) + sets);
+        } else if (sets > 0) {
+          derived.push({ ...material, ...definition, productId: id, quantity: 0, combo: true,
+            inventoryFnsku: "", fnsku: "", msku: "", stockRowId: "", fromComponents: true, componentSets: sets });
+        }
+      }
+    }
+    const candidates = [...items, ...derived];
+    const eligible = candidates.filter(item => item.quantity > 0 || limits.get(capacityKey(item)) > 0);
+    const stockRows = [];
+    let unclassified = 0;
+    for (const item of eligible) {
+      const detail = details.get(item.productId) || activeParentDetails.get(item.productId);
+      const type = detail?.type;
+      const capKey = capacityKey(item);
+      const warehouseLimit = type === "combo" ? limits.get(capKey) : undefined;
+      const rawWarehouseLimit = type === "combo" ? (rawLimits ? rawLimits.get(capKey) : warehouseLimit) : undefined;
+      const capacity = item.fromComponents
+        ? (warehouseLimit === undefined ? undefined : Math.min(item.componentSets, warehouseLimit))
+        : warehouseLimit;
+      if (type && type !== "material" && (item.quantity > 0 || capacity > 0)) {
+        stockRows.push({
+          ...detail, ...item, type, warehouseLimit, rawWarehouseLimit, capacity,
+          rawQuantity: item.rawQuantity ?? item.quantity,
+          componentSets: item.fromComponents ? item.componentSets : nativeSets.get(stockOwnerKey(item))
+        });
+      }
+      if (type === undefined) unclassified++;
+    }
+    const grouped = groupStockBySku(stockRows).sort((a, b) => b.quantity - a.quantity || (b.capacity ?? 0) - (a.capacity ?? 0));
+    for (const item of grouped) {
+      item.rawQuantity = item.sources.reduce((sum, source) => sum + (source.rawQuantity ?? source.quantity), 0);
+      item.planSources = contributingSources(item, amazonStores);
+      const directMeta = planMetaBySku?.get(item.sku);
+      const sharedMeta = componentReserveBySku?.get(item.sku);
+      if (directMeta || sharedMeta) {
+        item.pendingPlan = {
+          quantity: directMeta?.quantity || 0,
+          finishedDeducted: directMeta?.finishedDeducted || 0,
+          assemblyDeducted: directMeta?.assemblyDeducted || 0,
+          batches: directMeta ? serializeBatches(directMeta.batches) : [],
+          sharedComponentBatches: sharedMeta ? serializeBatches(sharedMeta.batches) : [],
+          componentReserved: Boolean(sharedMeta && (!directMeta || item.warehouses.some(w =>
+            w.rawWarehouseLimit !== undefined && w.warehouseLimit !== undefined &&
+            w.rawWarehouseLimit - w.warehouseLimit > (directMeta?.assemblyDeducted || 0)
+          )))
+        };
+      }
+    }
+    return { results: grouped, unclassified };
+  }
+
+  function buildPreviewDataset({
+    items, materialStock, details, parentDetails, limits, amazonStores, parentFilters,
+    pendingPlans, selectedWids, selectedStores
+  }) {
+    const scopedPlans = filterScopedPendingPlans(pendingPlans, selectedWids, selectedStores);
+    const planMetaBySku = new Map();
+    const batchSet = new Set();
+    for (const plan of scopedPlans) {
+      if (plan.batchSeq) batchSet.add(plan.batchSeq);
+      if (!planMetaBySku.has(plan.sku)) {
+        planMetaBySku.set(plan.sku, { quantity: 0, finishedDeducted: 0, assemblyDeducted: 0, batches: new Map() });
+      }
+      const meta = planMetaBySku.get(plan.sku);
+      meta.quantity += plan.quantity;
+      recordBatchQuantity(meta.batches, plan.batchSeq, plan.quantity);
+    }
+
+    const rawBuilt = buildResultsFromStock({
+      items, materialStock, details, parentDetails, limits, rawLimits: limits, amazonStores, parentFilters,
+      planMetaBySku, componentReserveBySku: null
+    });
+
+    if (!scopedPlans.length) {
+      return {
+        rawResults: rawBuilt.results,
+        deductedResults: rawBuilt.results,
+        unclassified: rawBuilt.unclassified,
+        hiddenByPlansCount: 0,
+        appliedPlanCount: 0,
+        appliedBatchCount: 0,
+        reservedComponentsBySku: new Map(),
+        reservedComponentsById: new Map()
+      };
+    }
+
+    const clonedItems = items.map(item => ({ ...item, rawQuantity: item.quantity }));
+    const clonedMaterials = materialStock.map(item => ({ ...item, rawQuantity: item.quantity }));
+    const rawWhSets = warehouseBuildableSetsMap(clonedMaterials, details);
+
+    const directComboDemand = new Map();
+    const reservedComponentsBySku = new Map();
+    const reservedComponentsById = new Map();
+
+    const deductFromMatchingMaterialRow = (sourceRow, amount) => {
+      if (amount <= 0) return;
+      let left = amount;
+      for (const mat of clonedMaterials) {
+        if (left <= 0 || mat.quantity <= 0) continue;
+        const matched = sourceRow.stockRowId && mat.stockRowId
+          ? mat.stockRowId === sourceRow.stockRowId && mat.warehouseId === sourceRow.warehouseId
+          : mat.warehouseId === sourceRow.warehouseId && mat.productId === sourceRow.productId &&
+            (mat.storeId || "0") === (sourceRow.storeId || "0") &&
+            (mat.inventoryFnsku || "") === (sourceRow.inventoryFnsku || "");
+        if (!matched) continue;
+        const take = Math.min(mat.quantity, left);
+        mat.quantity -= take;
+        left -= take;
+      }
+    };
+
+    const pickFinishedCandidates = (plan) => {
+      const tier1 = [];
+      const tier2 = [];
+      const tier3 = [];
+      for (const row of clonedItems) {
+        if (row.warehouseId !== plan.warehouseId || row.sku !== plan.sku || row.quantity <= 0) continue;
+        const rowStore = row.storeId || "0";
+        const bound = stockHasBinding(row);
+        if (rowStore === plan.storeId && plan.storeId !== "0") {
+          if (bound && planMatchesStockBinding(row, plan)) tier1.push(row);
+          else if (!bound) tier2.push(row);
+        } else if (rowStore === "0") {
+          if (!bound || planMatchesStockBinding(row, plan)) tier3.push(row);
+        }
+      }
+      return [...tier1, ...tier2, ...tier3];
+    };
+
+    const deductComponentStock = (warehouseId, storeId, partId, need) => {
+      let left = need;
+      const storeRows = [];
+      const publicRows = [];
+      for (const mat of clonedMaterials) {
+        if (mat.warehouseId !== warehouseId || mat.productId !== partId || mat.quantity <= 0) continue;
+        const matStore = mat.storeId || "0";
+        if (matStore === storeId && storeId !== "0") storeRows.push(mat);
+        else if (matStore === "0") publicRows.push(mat);
+      }
+      for (const mat of [...storeRows, ...publicRows]) {
+        if (left <= 0) break;
+        const take = Math.min(mat.quantity, left);
+        mat.quantity -= take;
+        left -= take;
+      }
+    };
+
+    for (const plan of scopedPlans) {
+      const meta = planMetaBySku.get(plan.sku);
+      let remaining = plan.quantity;
+      for (const row of pickFinishedCandidates(plan)) {
+        if (remaining <= 0) break;
+        const take = Math.min(row.quantity, remaining);
+        row.quantity -= take;
+        remaining -= take;
+        meta.finishedDeducted += take;
+        deductFromMatchingMaterialRow(row, take);
+      }
+
+      if (plan.isCombo && remaining > 0) {
+        meta.assemblyDeducted += remaining;
+        const capKey = plan.warehouseId + "/" + plan.productId;
+        if (plan.productId) {
+          directComboDemand.set(capKey, (directComboDemand.get(capKey) || 0) + remaining);
+        }
+        const detail = details.get(plan.productId) || parentDetails?.get(plan.productId);
+        for (const part of detail?.components || []) {
+          const perSet = stockNumber(part.quantity);
+          if (!perSet || perSet <= 0) continue;
+          const need = remaining * perSet;
+          if (part.id) {
+            deductComponentStock(plan.warehouseId, plan.storeId, part.id, need);
+            const idKey = plan.warehouseId + "/" + part.id;
+            if (!reservedComponentsById.has(idKey)) reservedComponentsById.set(idKey, { quantity: 0, batches: new Map() });
+            const entry = reservedComponentsById.get(idKey);
+            entry.quantity += need;
+            recordBatchQuantity(entry.batches, plan.batchSeq, need);
+          }
+          if (part.sku) {
+            const skuKey = plan.warehouseId + "/" + part.sku;
+            if (!reservedComponentsBySku.has(skuKey)) reservedComponentsBySku.set(skuKey, { quantity: 0, batches: new Map() });
+            const entry = reservedComponentsBySku.get(skuKey);
+            entry.quantity += need;
+            recordBatchQuantity(entry.batches, plan.batchSeq, need);
+          }
+        }
+      }
+    }
+
+    const netWhSets = warehouseBuildableSetsMap(clonedMaterials, details);
+    const netLimits = new Map();
+    for (const [capKey, rawLimit] of limits) {
+      const direct = directComboDemand.get(capKey) || 0;
+      const rawObs = rawWhSets.get(capKey) || 0;
+      const netObs = netWhSets.get(capKey) || 0;
+      const unobserved = Math.max(0, rawLimit - rawObs);
+      const byDirect = Math.max(0, rawLimit - direct);
+      const byParts = Math.max(0, netObs + unobserved);
+      netLimits.set(capKey, Math.min(byDirect, byParts));
+    }
+
+    const componentReserveBySku = new Map();
+    for (const [capKey, rawLimit] of limits) {
+      const netLimit = netLimits.get(capKey);
+      if (netLimit === undefined || netLimit >= rawLimit) continue;
+      const [warehouseId, productId] = capKey.split("/");
+      const detail = details.get(productId) || parentDetails?.get(productId);
+      if (!detail?.sku || !detail.components?.length) continue;
+      const batches = new Map();
+      for (const part of detail.components) {
+        const res = (part.id && reservedComponentsById.get(warehouseId + "/" + part.id)) ||
+          (part.sku && reservedComponentsBySku.get(warehouseId + "/" + part.sku));
+        if (!res) continue;
+        for (const [seq, qty] of res.batches) recordBatchQuantity(batches, seq, qty);
+      }
+      if (batches.size) {
+        if (!componentReserveBySku.has(detail.sku)) componentReserveBySku.set(detail.sku, { batches: new Map() });
+        const target = componentReserveBySku.get(detail.sku);
+        for (const [seq, qty] of batches) recordBatchQuantity(target.batches, seq, qty);
+      }
+    }
+
+    const deductedBuilt = buildResultsFromStock({
+      items: clonedItems, materialStock: clonedMaterials, details, parentDetails,
+      limits: netLimits, rawLimits: limits, amazonStores, parentFilters,
+      planMetaBySku, componentReserveBySku
+    });
+
+    const rawQuantityBySku = new Map(rawBuilt.results.map(item => [item.sku, item.quantity]));
+    for (const item of deductedBuilt.results) {
+      if (rawQuantityBySku.has(item.sku)) item.rawQuantity = rawQuantityBySku.get(item.sku);
+    }
+
+    const remainingSkus = new Set(deductedBuilt.results.map(item => item.sku));
+    const hiddenByPlansCount = rawBuilt.results.filter(item => !remainingSkus.has(item.sku)).length;
+
+    return {
+      rawResults: rawBuilt.results,
+      deductedResults: deductedBuilt.results,
+      unclassified: rawBuilt.unclassified,
+      hiddenByPlansCount,
+      appliedPlanCount: scopedPlans.length,
+      appliedBatchCount: batchSet.size,
+      reservedComponentsBySku,
+      reservedComponentsById
+    };
+  }
+
+  async function loadPendingPlans(state, vm, signature, widList) {
+    state.progress = "正在核对待处理 FBA 发货计划…";
+    render(state);
+    const baseParams = {
+      receive_warehouse_type: "1",
+      status: "5",
+      wids: String(widList),
+      search_field_time: "gmt_create",
+      start_date: "",
+      end_date: ""
+    };
+    const batches = [];
+    let offset = 0;
+    let total;
+    do {
+      const response = await vm.$post("/api/fba_plan/planGroupListV2", {
+        ...baseParams,
+        offset,
+        length: pendingPlanBatchSize
+      }, {}, null, null, "sf-ship-ready-pending-plans");
+      if (!assertCurrent(state, vm, signature)) return;
+      const pageList = response?.data?.plan_list;
+      const rowCount = Number(response?.data?.total);
+      if (response?.code !== 1 || !Array.isArray(pageList) || response.data.total == null ||
+          !Number.isSafeInteger(rowCount) || rowCount < 0) {
+        throw new Error("领星未返回完整待处理发货计划列表。");
+      }
+      if ((total !== undefined && total !== rowCount) || (!pageList.length && offset < rowCount)) {
+        throw new Error("查询期间待处理发货计划列表发生变化。");
+      }
+      total = rowCount;
+      batches.push(...pageList);
+      offset += pageList.length;
+    } while (offset < total);
+
+    const toExpand = batches.filter(batch => {
+      const previewLen = Array.isArray(batch.list) ? batch.list.length : 0;
+      const expected = Number(batch.item_total_count ?? previewLen);
+      return Number.isFinite(expected) && previewLen < expected;
+    });
+
+    const expandedMap = new Map();
+    for (let i = 0; i < toExpand.length; i += pendingPlanExpandConcurrency) {
+      const chunk = toExpand.slice(i, i + pendingPlanExpandConcurrency);
+      const responses = await Promise.all(chunk.map((batch, slot) => vm.$post("/api/fba_plan/getPlanGroupProducts", {
+        ...baseParams,
+        ...(batch.ispg_id ? { ispg_id: batch.ispg_id } : { seq: batch.seq })
+      }, {}, null, null, "sf-ship-ready-pending-plan-items-" + slot)));
+      if (!assertCurrent(state, vm, signature)) return;
+      for (const [slot, response] of responses.entries()) {
+        const batch = chunk[slot];
+        const rows = response?.data?.list;
+        const expected = Number(response?.data?.item_total_count ?? batch.item_total_count ?? 0);
+        if (response?.code !== 1 || !Array.isArray(rows) || (Number.isFinite(expected) && rows.length < expected)) {
+          throw new Error("领星未返回完整发货计划明细。");
+        }
+        expandedMap.set(batch, rows);
+      }
+    }
+
+    const seen = new Set();
+    const plans = [];
+    for (const batch of batches) {
+      const rows = expandedMap.get(batch) ?? (Array.isArray(batch.list) ? batch.list : []);
+      for (const row of rows) {
+        const normalized = normalizePendingPlanRow(row, batch);
+        if (!normalized) continue;
+        const dedupeKey = normalized.ispId || normalized.orderSn ||
+          JSON.stringify([normalized.batchSeq, normalized.warehouseId, normalized.storeId, normalized.sku, normalized.msku, normalized.fnsku, normalized.quantity]);
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        plans.push(normalized);
+      }
+    }
+    return plans;
+  }
+
+  function applyActiveView(state) {
+    if (!state || !state.rawResults) return;
+    const useDeducted = state.deductPlans.checked && !state.pendingPlansError;
+    const nextResults = useDeducted ? state.deductedResults : state.rawResults;
+    const selectedSkus = new Set(Array.from(state.selected, item => item.sku));
+    state.selected.clear();
+    for (const item of nextResults) {
+      if (selectedSkus.has(item.sku) && isSelectable(item)) state.selected.add(item);
+    }
+    state.results = nextResults;
+    state.page = 1;
+    refreshOwnerOptions(state);
+    render(state);
+    state.contents.scrollTop = 0;
+  }
+
   async function load(state) {
     if (state !== view || state.refresh.disabled) return;
     state.results = undefined;
+    state.rawResults = undefined;
+    state.deductedResults = undefined;
     state.error = undefined;
     state.unclassified = 0;
     state.missingLimits = 0;
+    state.pendingPlansError = false;
+    state.hiddenByPlansCount = 0;
+    state.appliedPlanCount = 0;
+    state.appliedBatchCount = 0;
+    state.reservedComponentsBySku = new Map();
+    state.reservedComponentsById = new Map();
     state.selected.clear();
     state.componentStocks = new Map();
     state.page = 1;
@@ -655,20 +1121,47 @@
       const eligible = candidates.filter(item => item.quantity > 0 || limits.get(capacityKey(item)) > 0);
       if (!await loadProductDetails(state, vm, signature, eligible.map(item => item.productId), details) ||
           !assertCurrent(state, vm, signature)) return;
-      const stockRows = [];
-      for (const item of eligible) {
-        const detail = details.get(item.productId);
-        const type = detail?.type;
-        const warehouseLimit = type === "combo" ? limits.get(capacityKey(item)) : undefined;
-        const capacity = item.fromComponents ? Math.min(item.componentSets, warehouseLimit) : warehouseLimit;
-        if (type && type !== "material" && (item.quantity > 0 || capacity > 0)) {
-          stockRows.push({ ...detail, ...item, type, warehouseLimit, capacity,
-            componentSets: item.fromComponents ? item.componentSets : nativeSets.get(stockOwnerKey(item)) });
-        }
-        if (type === undefined) state.unclassified++;
+
+      let pendingPlans = [];
+      try {
+        const fetched = await loadPendingPlans(state, vm, signature, scoped.wid_list);
+        if (!fetched) return;
+        pendingPlans = fetched;
+      } catch {
+        if (!assertCurrent(state, vm, signature)) return;
+        state.pendingPlansError = true;
       }
-      state.results = groupStockBySku(stockRows).sort((a, b) => b.quantity - a.quantity || (b.capacity ?? 0) - (a.capacity ?? 0));
-      for (const item of state.results) item.planSources = contributingSources(item, state.amazonStores);
+
+      if (pendingPlans.length) {
+        const scopedPlans = filterScopedPendingPlans(pendingPlans, scoped.wid_list, selectedStores);
+        const comboPlanProductIds = scopedPlans.filter(plan => plan.isCombo && plan.productId).map(plan => plan.productId);
+        if (comboPlanProductIds.length) {
+          try {
+            const loaded = await loadProductDetails(state, vm, signature, comboPlanProductIds, details);
+            if (!loaded || !assertCurrent(state, vm, signature)) return;
+          } catch {
+            if (!assertCurrent(state, vm, signature)) return;
+            state.pendingPlansError = true;
+            pendingPlans = [];
+          }
+        }
+      }
+
+      const dataset = buildPreviewDataset({
+        items, materialStock, details, parentDetails, limits, amazonStores: state.amazonStores, parentFilters,
+        pendingPlans: state.pendingPlansError ? [] : pendingPlans,
+        selectedWids: scoped.wid_list,
+        selectedStores
+      });
+      state.rawResults = dataset.rawResults;
+      state.deductedResults = dataset.deductedResults;
+      state.unclassified = dataset.unclassified;
+      state.hiddenByPlansCount = dataset.hiddenByPlansCount;
+      state.appliedPlanCount = dataset.appliedPlanCount;
+      state.appliedBatchCount = dataset.appliedBatchCount;
+      state.reservedComponentsBySku = dataset.reservedComponentsBySku;
+      state.reservedComponentsById = dataset.reservedComponentsById;
+      state.results = state.deductPlans.checked && !state.pendingPlansError ? dataset.deductedResults : dataset.rawResults;
       refreshOwnerOptions(state);
     } catch (error) {
       if (view !== state) return;
@@ -1049,6 +1542,9 @@
         quantity: source.quantity, capacity: source.capacity, ownerLimit: source.ownerLimit, nativeOrigins: source.nativeOrigins
       }))
     }));
+    const reservedComponents = state.deductPlans.checked && !state.pendingPlansError
+      ? Object.fromEntries(Array.from(state.reservedComponentsBySku ?? [], ([key, entry]) => [key, entry.quantity]))
+      : {};
     const target = warehouse.$router.resolve({ path: "/createShipmentPlan", query: { receive_warehouse_type: "1" } });
     const tab = window.open("about:blank", "_blank");
     if (!tab) {
@@ -1056,7 +1552,7 @@
       return;
     }
     try {
-      tab.sessionStorage.setItem(planSelectionKey, JSON.stringify({ items, created: Date.now() }));
+      tab.sessionStorage.setItem(planSelectionKey, JSON.stringify({ items, reservedComponents, created: Date.now() }));
       tab.opener = null;
       tab.location.replace(new URL(target.href, location.origin).href);
     } catch {
@@ -1128,7 +1624,7 @@
   }
 
   // Each warehouse has one assembly limit per finished SKU, independent of its inventory rows.
-  async function preparePlanStock(plan, items) {
+  async function preparePlanStock(plan, items, reservedComponents = {}) {
     const pools = new Map();
     const users = new Map();
     const shared = new Map();
@@ -1166,7 +1662,8 @@
           const key = pool.warehouseId + "/" + part.sku;
           const balance = stockNumber(part.storageGoodNum);
           if (keys.includes(key) && balance >= 0) {
-            shared.set(key, balance);
+            const reserved = Number(reservedComponents?.[key]) || 0;
+            shared.set(key, Math.max(0, balance - reserved));
             missing.delete(key);
           }
         }
@@ -1262,7 +1759,7 @@
     });
   }
 
-  async function populateNewPlan(items) {
+  async function populateNewPlan(items, reservedComponents = {}) {
     let plan;
     let picker;
     let locked;
@@ -1276,7 +1773,7 @@
       }, "领星 FBA 新计划表单未加载完成。");
       if (String(plan.ruleForm.receive_warehouse_type) !== "1" || plan.ruleForm.seq || plan.ruleForm.ispg_id ||
           plan.tableData.length || plan.dialogVisible_addProduct) throw new Error("当前表单已有内容，请核对后再带入商品。");
-      const stock = await preparePlanStock(plan, items);
+      const stock = await preparePlanStock(plan, items, reservedComponents);
       picker = await openPlanPicker(plan);
       fillConfirmedQuantities(plan, picker, stock, pending);
       locked = picker.$el;
@@ -1340,7 +1837,7 @@
       return;
     }
     if (Array.isArray(request?.items) && request.items.length && Date.now() - request.created < 120000) {
-      void populateNewPlan(request.items);
+      void populateNewPlan(request.items, request.reservedComponents || {});
     }
   }
 
@@ -1367,12 +1864,28 @@
     kind.append(element("span", item.type === "combo" ? "组合成品" : "单品成品", "kind " + item.type));
     const hasCapacity = item.warehouses.some(source => source.capacity > 0);
     if (item.quantity <= 0 && hasCapacity) kind.append(element("small", "需现场加工", "needs-assembly"));
+    const deducting = state.deductPlans.checked && !state.pendingPlansError;
+    if (item.pendingPlan?.quantity > 0) {
+      const summary = formatBatchSummary(item.pendingPlan.batches);
+      const prefix = deducting ? "已扣待处理 " : "待处理计划占 ";
+      const note = element("small", prefix + number.format(item.pendingPlan.quantity) + (summary.short ? " · " + summary.short : ""), "pending-plan-note");
+      if (summary.full) note.title = "待处理且未锁库存的发货计划：" + summary.full;
+      kind.append(note);
+    } else if (deducting && item.pendingPlan?.componentReserved) {
+      const summary = formatBatchSummary(item.pendingPlan.sharedComponentBatches);
+      const note = element("small", "共用组件待处理已占" + (summary.short ? " · " + summary.short : ""), "pending-plan-note");
+      if (summary.full) note.title = "共用组件已被待处理发货计划占用：" + summary.full;
+      kind.append(note);
+    }
     const shop = element("td", item.shops || (hasCapacity ? "待选店铺" : "—"));
     if (item.sources.every(source => source.fromComponents)) shop.append(element("small", "按组件归属"));
     if (item.fnsku) shop.append(element("small", "FNSKU " + item.fnsku));
     if (item.msku) shop.append(element("small", "MSKU " + item.msku));
     const qty = element("td", undefined, "quantity");
     qty.append(receiptButton(state, item));
+    if (deducting && item.rawQuantity > item.quantity) {
+      qty.append(element("small", "原可用 " + number.format(item.rawQuantity), "deducted-raw"));
+    }
     if (item.unit) qty.append(element("small", item.unit));
     const capacity = element("td", undefined, "quantity");
     if (item.type === "combo") {
@@ -1381,6 +1894,9 @@
         const line = element("div", prefix);
         line.append(warehouse.warehouseLimit === undefined ? "—" : processingReceiptButton(state, warehouse, warehouse.warehouseLimit));
         capacity.append(line);
+        if (deducting && warehouse.rawWarehouseLimit !== undefined && warehouse.rawWarehouseLimit > warehouse.warehouseLimit) {
+          capacity.append(element("small", "原可加工 " + number.format(warehouse.rawWarehouseLimit), "deducted-raw"));
+        }
         if (warehouse.fromComponents && warehouse.capacity < warehouse.warehouseLimit) {
           capacity.append(element("small", "按组件归属 " + number.format(warehouse.capacity) + " 套"));
         }
@@ -1497,29 +2013,43 @@
         const data = await warehouseComponentStock(state.warehouse.__vue__, state.componentStocks, item);
         const byId = new Map(data.list.map(row => [String(row.productId ?? ""), row]));
         const bySku = new Map(data.list.map(row => [row.sku, row]));
+        const deducting = state.deductPlans.checked && !state.pendingPlansError;
         for (const entry of componentCells) {
           const { component, perSet, available, assemblable } = entry;
           const stock = (component.id && byId.get(component.id)) || bySku.get(component.sku);
-          const quantity = stockNumber(stock?.storageGoodNum);
+          const rawQuantity = stockNumber(stock?.storageGoodNum);
+          const reserved = deducting
+            ? (state.reservedComponentsById?.get(item.warehouseId + "/" + component.id) ||
+               state.reservedComponentsBySku?.get(item.warehouseId + "/" + component.sku))
+            : undefined;
+          const reservedQty = reserved?.quantity || 0;
+          const effectiveQuantity = rawQuantity === undefined ? undefined : Math.max(0, rawQuantity - reservedQty);
           const nativePerSet = stockNumber(stock?.quantity);
-          if (quantity !== undefined && component.sku) {
+          if (effectiveQuantity !== undefined && component.sku) {
             available.replaceChildren(receiptButton(state, {
               sku: component.sku, productId: component.id, warehouseId: item.warehouseId,
-              warehouse: item.warehouse, quantity, allOwners: true
+              warehouse: item.warehouse, quantity: effectiveQuantity, allOwners: true
             }));
+            if (reservedQty > 0 && rawQuantity !== undefined) {
+              available.append(element("small", "原 " + number.format(rawQuantity) + " · 计划占 " + number.format(reservedQty), "deducted-raw"));
+            }
           } else {
-            available.textContent = quantity === undefined ? "—" : number.format(quantity);
+            available.textContent = effectiveQuantity === undefined ? "—" : number.format(effectiveQuantity);
           }
-          if (quantity !== undefined && perSet > 0 && nativePerSet === perSet) {
-            entry.capacity = Math.max(0, Math.floor(quantity / perSet));
+          if (effectiveQuantity !== undefined && perSet > 0 && nativePerSet === perSet) {
+            entry.capacity = Math.max(0, Math.floor(effectiveQuantity / perSet));
             assemblable.textContent = number.format(entry.capacity);
           }
         }
         highlightShortages();
         const total = stockNumber(data.idealProcessingQuantity);
+        const effectiveTotal = deducting && item.warehouseLimit !== undefined ? item.warehouseLimit : total;
         stockStatus.replaceChildren("同仓整套可组合量 ");
-        if (total === undefined) stockStatus.append("—");
-        else stockStatus.append(processingReceiptButton(state, item, total), " 套");
+        if (effectiveTotal === undefined) stockStatus.append("—");
+        else stockStatus.append(processingReceiptButton(state, item, effectiveTotal), " 套");
+        if (deducting && total !== undefined && effectiveTotal !== undefined && total > effectiveTotal) {
+          stockStatus.append("（原 " + number.format(total) + " 套）");
+        }
         stockState = "loaded";
       } catch {
         stockState = undefined;
@@ -1534,12 +2064,13 @@
   }
 
   function render(state) {
-    const { query, type, shop, status, contents, pagination, results } = state;
+    const { query, type, shop, status, deductPlans, contents, pagination, results } = state;
     query.disabled = !results;
     type.disabled = !results;
     state.clearType.hidden = !type.value;
     state.clearType.disabled = !results;
     shop.disabled = state.refresh.disabled || shop.options.length < 2;
+    deductPlans.disabled = !results || Boolean(state.pendingPlansError);
     state.ownerToggle.disabled = !results;
     state.clearOwners.disabled = !state.owners.size;
     const ownerLabels = Array.from(state.owners, name => name || "未设置负责人");
@@ -1564,10 +2095,27 @@
     state.page = Math.min(pages, Math.max(1, state.page));
     status.textContent = "符合 " + number.format(matching.length) + " 个成品 SKU";
     if (ownerLabels.length) status.textContent += " · 负责人 " + ownerLabels.join("、");
+    if (state.pendingPlansError) {
+      status.textContent += " · 待处理发货计划暂未取得（当前未扣减），可刷新重试";
+    } else if (state.appliedPlanCount > 0) {
+      if (deductPlans.checked) {
+        status.textContent += " · 已扣除 " + number.format(state.appliedBatchCount) + " 批待处理计划（" +
+          number.format(state.appliedPlanCount) + " 项" +
+          (state.hiddenByPlansCount ? "，隐藏 " + number.format(state.hiddenByPlansCount) + " 个已排满 SKU" : "") + "）";
+      } else {
+        status.textContent += " · 未扣除待处理计划（" + number.format(state.appliedBatchCount) + " 批 / " +
+          number.format(state.appliedPlanCount) + " 项）";
+      }
+    }
     if (state.unclassified) status.textContent += " · " + number.format(state.unclassified) + " 条因成品资料不足未展示";
     if (state.missingLimits) status.textContent += " · " + number.format(state.missingLimits) + " 项同仓最大加工量暂未取得，可刷新重查";
     if (!matching.length) {
-      contents.append(element("p", results.length ? "没有匹配的成品。" : "当前筛选下没有可发货的成品。", "empty"));
+      const emptyMessage = results.length
+        ? "没有匹配的成品。"
+        : (deductPlans.checked && !state.pendingPlansError && state.hiddenByPlansCount > 0
+          ? "当前筛选下的可发成品已全部包含在待处理发货计划中（隐藏 " + number.format(state.hiddenByPlansCount) + " 个 SKU）。可取消勾选「扣除待处理发货计划」核对原库存。"
+          : "当前筛选下没有可发货的成品。");
+      contents.append(element("p", emptyMessage, "empty"));
       return;
     }
     const table = element("table");
@@ -1610,8 +2158,20 @@
     if (frame === undefined && (entry || route.test(location.pathname))) frame = requestAnimationFrame(sync);
   }
 
-  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
-  window.addEventListener("popstate", schedule);
-  schedule();
-  receivePlanSelection();
+  if (typeof document !== "undefined" && document.body) {
+    new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
+    window.addEventListener("popstate", schedule);
+    schedule();
+    receivePlanSelection();
+  }
+  if (typeof module === "object" && module.exports) {
+    module.exports = {
+      normalizePendingPlanRow,
+      filterScopedPendingPlans,
+      buildPreviewDataset,
+      formatBatchSummary,
+      takePlanQuantity,
+      preparePlanStock
+    };
+  }
 })();
