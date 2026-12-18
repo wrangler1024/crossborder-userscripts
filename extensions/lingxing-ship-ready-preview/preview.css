@@ -120,13 +120,43 @@
 #sf-ship-ready :disabled { color: #697c74; background: #f3f5f4; cursor: default; }
 #sf-ship-ready :focus-visible, #sf-ship-ready-entry:focus-visible { outline: 2px solid #148162; outline-offset: 2px; }
 
+#sf-ship-ready .toolbar-status {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 4px 24px 6px;
+}
+
 #sf-ship-ready .status {
-  min-height: 29px;
+  min-height: 24px;
   margin: 0;
-  padding: 4px 24px;
   color: #4d665b;
   overflow-wrap: anywhere;
 }
+
+#sf-ship-ready .deduct-plans {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: #233c33;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+#sf-ship-ready .deduct-plans input {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  padding: 0;
+  accent-color: #147252;
+}
+
+#sf-ship-ready .deduct-plans:has(:disabled) { color: #697c74; cursor: default; }
 
 #sf-ship-ready .status.error { color: #a22f2f; }
 #sf-ship-ready .results { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
@@ -208,6 +238,8 @@
 
 #sf-ship-ready .kind.combo { background: #e2f5ea; color: #1b6044; }
 #sf-ship-ready .needs-assembly { margin-top: 3px; color: #865119; }
+#sf-ship-ready .pending-plan-note { margin-top: 3px; color: #9a5411; font-weight: 500; }
+#sf-ship-ready .deducted-raw { margin-top: 2px; color: #6c8077; font-weight: 400; }
 
 #sf-ship-ready .component-toggle {
   display: block;
