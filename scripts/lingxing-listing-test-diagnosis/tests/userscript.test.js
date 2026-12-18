@@ -260,6 +260,67 @@ test('首单在刊登后但早于开售，只统计出单事实，排除在耗�
   assert.equal(r.daysToFirstOrder, null);
 });
 
+test('有销量但缺首单日期时，明细、沉默筛选、统计和导出口径一致', async (t) => {
+  const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
+    url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const list = [
+    { msku: 'WITH-SALES', thirty_volume: '11', fourteen_volume: 6 },
+    { msku: 'NO-SALES' },
+    { msku: 'KNOWN-DATE', first_order_time: '2024-02-02', fourteen_volume: 5 },
+    { msku: 'NO-ON-SALE', on_sale_time: '', total_volume: '1' },
+  ].map(r => ({
+    store_id: 1, open_date: '2024-01-01', on_sale_time: '2024-02-01',
+    status: 1, fulfillment_channel_type: 'FBA', afn_fulfillable_quantity: 10, ...r,
+  }));
+  document.querySelector('#app').__vue__ = {
+    $options: { name: 'ScListing' }, getParams: () => ({}),
+    $get: async () => ({ sellers: [{ sid: 1, name: 'Example' }] }),
+    $gwPost: async () => ({ code: 1, data: { total: list.length, list } }),
+  };
+  window.eval(fs.readFileSync(require.resolve('../lingxing-listing-test-diagnosis.user.js'), 'utf8'));
+  const api = window.__lxTestDiag;
+  t.after(() => { api.teardown(); window.close(); });
+  api.state.modalOpen = true;
+  await api.runDiagnosis();
+  const { summary, diagnosedRows } = api.state;
+  assert.equal(summary.ordered, 2);
+  assert.equal(summary.breakZeroRate, 2 / 3);
+  assert.equal(summary.timedOrders, 1);
+  assert.equal(summary.medianD2fo, 1);
+  assert.equal(summary.hotFast, 1);
+  assert.equal(summary.pendingCounts.ordered, 1);
+  for (const stats of [summary, summary.stores[0]]) {
+    assert.equal(stats.cohort7Base, 2);
+    assert.equal(stats.cohort7Rate, 0.5);
+    assert.equal(stats.cohort14Base, 2);
+    assert.equal(stats.cohort14Rate, 0.5);
+  }
+  assert.equal(summary.silentStopPlus, 1);
+  assert.equal(summary.stores[0].silentStop, 1);
+
+  document.querySelector('[data-act="jump-cat"][data-val="missing_first_order"]').click();
+  const [pending] = api.getFilteredDetailRows();
+  assert.equal(api.getFilteredDetailRows().length, 1);
+  assert.equal(pending.msku, 'WITH-SALES');
+  assert.equal(pending.first_order_date, '');
+  assert.equal(pending.daysToFirstOrder, null);
+  assert.match(document.querySelector('.lxtd-table').textContent, /已出单 · 首单日期待核/);
+  assert.match(Core.buildDiagnosisCsv([pending]), /首单日期待核/);
+  assert.match(new TextDecoder().decode(Core.buildDiagnosisXlsx(summary, [pending])), /首单日期待核/);
+
+  for (const category of ['silent_warn_plus', 'silent_decision_plus', 'silent_stop_plus']) {
+    document.querySelector(`[data-act="set-cat"][data-val="${category}"]`).click();
+    assert.equal(api.getFilteredDetailRows().length, 1);
+    assert.equal(api.getFilteredDetailRows()[0].msku, 'NO-SALES');
+  }
+  const missingBoth = diagnosedRows.find((r) => r.msku === 'NO-ON-SALE');
+  assert.equal(missingBoth.pendingReason, 'ordered');
+  assert.equal(Core.firstOrderText(missingBoth), '已出单 · 首单日期待核');
+});
+
 test('待补明细按店铺和关键词过滤，刊登前美国历史不展示或导出', async (t) => {
   const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
     url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
