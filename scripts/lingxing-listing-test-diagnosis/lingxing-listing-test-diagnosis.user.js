@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.2.0
+// @version      0.2.1
 // @description  在领星「销售 → Listing」页面一键开展全量精铺测款诊断：基于开售时间、首单时间、真实日均销量、广告花费与可售/在途库存，输出同龄 7/14 天破零率、店铺横向对比、四象限与沉默款分级预警清单，并支持一键导出双 Sheet Excel 与 CSV（只读，范围以登录账号权限为准）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.2.0';
+  const SCRIPT_VERSION = '0.2.1';
   const LISTING_PAGE_SIZE = 200;
 
   const DEFAULT_CONFIG = {
@@ -38,6 +38,7 @@
     no_stock_idle: { label: '无货待售', order: 8 },
     missing_onsale: { label: '待补开售时间', order: 9 },
     date_conflict: { label: '日期冲突', order: 10 },
+    missing_first_order: { label: '首单日期待核', order: 11 },
   };
 
   // 只根据 Listing 的字段分组，不推断实际的分类账同步状态。
@@ -48,8 +49,8 @@
     idle: { label: '无货待核', tone: 'no_stock_idle', advice: '暂无可售及在途库存，核对发货安排和历史库存' },
   };
 
-  function pendingReason(row) {
-    if (row.first_order_date) return 'ordered';
+  function pendingReason(row, hasOrder) {
+    if (hasOrder) return 'ordered';
     if (row.sellable > 0) return 'stocked';
     if (row.inbound > 0) return 'inbound';
     return 'idle';
@@ -58,6 +59,7 @@
   function firstOrderText(r) {
     if (r.dateAnomaly) return '已破零 · 日期待核';
     if (r.daysToFirstOrder != null) return r.daysToFirstOrder + ' 天';
+    if (r.hasOrder && !r.first_order_date) return '已出单 · 首单日期待核';
     if (r.hasOrder) return '已破零 · 耗时待核';
     return r.on_sale_date ? '未破零' : '暂无首单';
   }
@@ -204,16 +206,18 @@
 
     const cur = row.currency || '';
     const spend30Txt = row.spend30 > 0 ? `${cur}${row.spend30.toFixed(1)}` : '0';
+    const hasRecentSales = [row.volYesterday, row.vol7, row.vol14, row.vol30].some((volume) => volume > 0);
+    const hasOrder = Boolean(row.first_order_date) || hasRecentSales;
 
     if (!row.on_sale_date) {
-      const reason = pendingReason(row);
+      const reason = pendingReason(row, hasOrder);
       const pending = PENDING[reason];
       return {
         ...row,
         ageDays: null,
         prepDays: null,
         daysToFirstOrder: null,
-        hasOrder: Boolean(row.first_order_date),
+        hasOrder,
         dateAnomaly: false,
         dailyVelocity: Number((row.avg30 || row.avg14 || 0).toFixed(2)),
         dos: null,
@@ -221,7 +225,7 @@
         category: 'missing_onsale',
         pendingReason: reason,
         categoryLabel: pending.label,
-        advice: pending.advice,
+        advice: hasOrder && !row.first_order_date ? '近期已有销量，请核对首次可售日期和首单日期' : pending.advice,
       };
     }
 
@@ -232,7 +236,6 @@
 
     const rawD2fo = row.first_order_date ? diffDays(row.on_sale_date, row.first_order_date) : null;
     const dateAnomaly = rawD2fo !== null && rawD2fo < 0;
-    const hasOrder = rawD2fo !== null;
     const daysToFirstOrder = dateAnomaly ? null : rawD2fo;
 
     // 真实日均销量：开售不足30天按实际开售天数归一化，满30天按30天计算
@@ -240,7 +243,7 @@
     const volBasis = Math.max(row.vol30, row.vol14, 0);
     const dailyVelocity = Number((volBasis / denomDays).toFixed(2));
     const dos = dailyVelocity > 0 ? Math.round(row.sellable / dailyVelocity) : null;
-    const isOos = row.sellable <= 0 && (hasOrder || row.vol30 > 0 || row.vol14 > 0);
+    const isOos = row.sellable <= 0 && hasOrder;
 
     let category = 'cold_start';
     let advice = '';
@@ -273,6 +276,9 @@
         category = 'cold_start';
         advice = `刚开售 ${ageDays} 天（冷启动观察期），正常监测曝光与点击`;
       }
+    } else if (!row.first_order_date) {
+      category = 'missing_first_order';
+      advice = '近期已有销量，请按店铺和 MSKU 核对最早有效订单';
     } else if (row.vol14 === 0 && ageDays >= decisionDays) {
       category = 'stalled_after_order';
       if (row.sellable <= 0) {
@@ -334,9 +340,10 @@
     const prepList = withOnSale.map((r) => r.prepDays).filter((x) => x !== null).sort((a, b) => a - b);
 
     // 同龄队列破零率（Cohort-fair）
-    const cohort7Base = withOnSale.filter((r) => !r.dateAnomaly && r.ageDays >= warnDays);
+    const canMeasureCohort = (r) => !r.hasOrder || r.daysToFirstOrder !== null;
+    const cohort7Base = withOnSale.filter((r) => canMeasureCohort(r) && r.ageDays >= warnDays);
     const cohort7Hit = cohort7Base.filter((r) => r.hasOrder && r.daysToFirstOrder <= warnDays);
-    const cohort14Base = withOnSale.filter((r) => !r.dateAnomaly && r.ageDays >= decisionDays);
+    const cohort14Base = withOnSale.filter((r) => canMeasureCohort(r) && r.ageDays >= decisionDays);
     const cohort14Hit = cohort14Base.filter((r) => r.hasOrder && r.daysToFirstOrder <= decisionDays);
 
     const silentWarnPlus = withOnSale.filter((r) => !r.hasOrder && r.sellable > 0 && r.ageDays >= warnDays).length;
@@ -406,11 +413,11 @@
       st.velSum += r.dailyVelocity;
       st.spend30Sum += r.spend30;
       if (r.isOos) st.oos++;
-      if (!r.dateAnomaly && r.ageDays >= warnDays) {
+      if (canMeasureCohort(r) && r.ageDays >= warnDays) {
         st.c7Base++;
         if (r.hasOrder && r.daysToFirstOrder <= warnDays) st.c7Hit++;
       }
-      if (!r.dateAnomaly && r.ageDays >= decisionDays) {
+      if (canMeasureCohort(r) && r.ageDays >= decisionDays) {
         st.c14Base++;
         if (r.hasOrder && r.daysToFirstOrder <= decisionDays) st.c14Hit++;
       }
@@ -1044,6 +1051,7 @@
     const priorityRank = (r) => {
       const orderMap = {
         date_conflict: 0,
+        missing_first_order: 0,
         silent_stop: 1,
         silent_decision: 2,
         stalled_after_order: 3,
@@ -1258,6 +1266,7 @@
       .lxtd-panel [data-tone="silent_warn"] { --lxtd-mark: #c18b30; --lxtd-text: var(--lxtd-amber); --lxtd-tint: #fff6df; }
       .lxtd-panel [data-tone="cold_start"] { --lxtd-mark: #77759a; }
       .lxtd-panel [data-tone="no_stock_idle"] { --lxtd-mark: #817b96; }
+      .lxtd-panel [data-tone="missing_first_order"],
       .lxtd-panel [data-tone="missing_onsale"] { --lxtd-mark: #8863ba; --lxtd-text: #694499; --lxtd-tint: #f3edfb; }
       .lxtd-badge {
         display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 5px;
@@ -1300,6 +1309,7 @@
     }).join('');
 
     const catOrder = ['hot_fast', 'steady_order', 'stalled_after_order', 'silent_stop', 'silent_decision', 'silent_warn', 'cold_start', 'missing_onsale'];
+    if (sum.catCounts.missing_first_order) catOrder.push('missing_first_order');
     if (sum.catCounts.date_conflict) catOrder.push('date_conflict');
     if (sum.catCounts.no_stock_idle) catOrder.push('no_stock_idle');
     const totalBase = Math.max(1, sum.totalRows);
@@ -1397,6 +1407,9 @@
     ];
 
     // 柱状图按单个分型筛选，常驻的沉默款按钮按天数累计。为单个分型单独显示选中态。
+    if (sum.catCounts.missing_first_order) {
+      pills.push({ id: 'missing_first_order', label: `首单日期待核 (${sum.catCounts.missing_first_order})` });
+    }
     const pendingView = state.categoryFilter === 'missing_onsale' || state.categoryFilter.startsWith('pending:');
     const selected = pendingView ? 'missing_onsale' : state.categoryFilter;
     let pendingHtml = '';
@@ -1445,7 +1458,7 @@
         </td>
         <td style="white-space:nowrap;">
           <div>开售：${escHtml(r.on_sale_date || '—')}</div>
-          <div style="color:var(--lxtd-copy);">首单：${escHtml(r.first_order_date || '无')}</div>
+          <div style="color:var(--lxtd-copy);">首单：${escHtml(r.first_order_date || (r.hasOrder ? '待核' : '无'))}</div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
           <div><b>${firstOrderText(r)}</b></div>
@@ -1537,7 +1550,7 @@
           <div class="lxtd-kpi-sub">已出首单 ${sum.ordered} / ${sum.withOnSale}</div>
         </div>
         <div class="lxtd-kpi">
-          <div class="lxtd-kpi-label">${warnDays}天 / ${decisionDays}天同龄破零率</div>
+          <div class="lxtd-kpi-label" title="有出单证据但首单耗时待核的商品暂不计入样本">${warnDays}天 / ${decisionDays}天同龄破零率</div>
           <div class="lxtd-kpi-val">${fmtPct(sum.cohort7Rate)} <span style="font-size:14px;color:var(--lxtd-muted);">/</span> ${fmtPct(sum.cohort14Rate)}</div>
           <div class="lxtd-kpi-sub">满${warnDays}天 n=${sum.cohort7Base} ｜ 满${decisionDays}天 n=${sum.cohort14Base}</div>
         </div>
