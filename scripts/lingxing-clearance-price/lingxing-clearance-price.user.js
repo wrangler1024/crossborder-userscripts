@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 FBA 售价试算
 // @namespace    crossborder-userscripts/lingxing-clearance-price
-// @version      0.2.10
+// @version      0.2.11
 // @description  在领星 Listing 按实际在库成本试算 FBA 清货保本价、回款价和新品售价
 // @author       Samforo
 // @homepageURL  https://github.com/wrangler1024/crossborder-userscripts/tree/main/scripts/lingxing-clearance-price
@@ -297,6 +297,8 @@
       tax_rate: 0, tax_amount: '', declared_value_rate: 0, fba_fee: fallbackFba,
       other_fee: Number(template.other_fee_type) === 2 ? template.other_fee : '',
     };
+    // Apply the AU trial rate even when an existing ERP template supplies a different VAT rate.
+    if (target.market === 'AU') base.vat_tax_rate = starterTaxes.AU;
 
     async function calculate(inputs) {
       const res = await get(CALCULATE, inputs);
@@ -413,9 +415,8 @@
     return templates.some(template => (id && id === compact(template.tpt_id)) || (text && text === compact(template.template_name)));
   }
 
-  // The same 15% baseline used by the original template, with the project's general sales-tax assumptions.
-  // A configured site's clearance template takes precedence, including different rates and additional fees.
-  const starterTaxes = { CA: 0, US: 0, UK: 20, AU: 10, AE: 5 };
+  // VAT rates for the fallback templates. AU also uses this rate in all plugin quotes.
+  const starterTaxes = { CA: 0, US: 0, UK: 20, AU: 0, AE: 5 };
 
   function resultFingerprint(form) {
     return [form.trial_field_type, form.suggested_price, form.cg_price, form.transport_costs, form.fba_fee,

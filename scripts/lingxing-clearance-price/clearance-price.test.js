@@ -201,6 +201,32 @@ test('cash tier one rounds the purchase recovery threshold upward in the selling
   assert.deepEqual(result.recovery, { net: '0.27', goal: '0.27' });
 });
 
+test('uses zero VAT for every AU profile even when the form or ERP template has VAT set', async () => {
+  const costs = { merchandiseCny: 1.31, purchaseCny: 1.25, headCny: 3.992 };
+  const cases = [
+    { market: 'AU', currency: 'AUD', templateVat: {}, expectedVat: 0 },
+    { market: 'AU', currency: 'AUD', templateVat: { vat_tax_rate: 10 }, expectedVat: 0 },
+    { market: 'UK', currency: 'GBP', templateVat: { vat_tax_rate: 20 }, expectedVat: 20 },
+  ];
+  for (const { market, currency, templateVat, expectedVat } of cases) {
+    for (const profile of [...clearanceProfiles, ...newProductProfiles]) {
+      const calls = [];
+      const result = await quote(async (_, input) => {
+        calls.push(input.vat_tax_rate);
+        return { code: 1, data: {
+          suggested_price: '20.00', fba_fee: '4.00', gross_profit: '0.50',
+          profit_rate: profile.margin ?? 0, local_cg_price: profile.cost === 'purchase' ? '0.27' : '0.00',
+          transport_costs: input.transport_costs,
+          ads_fee: (20 * input.ads_fee_rate / 100).toFixed(2),
+          refund_amount: (20 * input.refund_rate / 100).toFixed(2),
+        } };
+      }, { ...listing, vat_tax_rate: 10 }, { platform_rate: 15, ...templateVat }, costs, { market, currency }, profile);
+      assert.deepEqual(calls, [expectedVat, expectedVat], `${market} ${profile.name}`);
+      assert.equal(result.form.vat_tax_rate, expectedVat);
+    }
+  }
+});
+
 test('new product profiles verify advertising and refund reserves and advance a cent if native rounding falls below target', async () => {
   const tiers = [
     ['FBA一档新品售价', 15, 25, '11.06', '11.07'],
