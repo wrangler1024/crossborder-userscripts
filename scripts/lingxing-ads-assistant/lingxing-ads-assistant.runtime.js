@@ -1,4 +1,4 @@
-// Generated shared runtime 0.10.0. Do not edit by hand.
+// Generated shared runtime 0.10.1. Do not edit by hand.
 function startLingxingAdsAssistant(){'use strict';
 const window=typeof unsafeWindow==='undefined'?globalThis.window:unsafeWindow;
 // The legacy page only offers navigation. No ERP session or business storage is used.
@@ -139,7 +139,7 @@ const DETAIL_TEMPLATE_FILENAME='广告创建详细参数模板.xlsx';
 function detailDefaultRow(){return [...DETAIL_INPUT_HEADERS.map(()=>''),...DETAIL_PARAMETERS.map(p=>p.value)];}
 
 const MODEL_VERSION = 'sop-20261110-preview-v4';
-const APP_VERSION = '0.10.0';
+const APP_VERSION = '0.10.1';
 const MIN_ACTIVE_STOCK=10;
 const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
 function assertCreationStock(stock,state){
@@ -886,7 +886,7 @@ function completedProductGroups(entries=[]){
     if(entry?.status!=='complete'||!entry.item)continue;
     const item=entry.item,pid=`${item.profileId}:${item.msku}`;
     if(!byProduct.has(pid))byProduct.set(pid,{profileId:item.profileId,shop:item.shop,msku:item.msku,campaigns:[]});
-    byProduct.get(pid).campaigns.push({name:item.campaign.name,type:item.campaign.type,campaignId:entry.campaignId||null,state:entry.payload?.groups?.[0]?.campaigns?.[0]?.state||'paused'});
+    byProduct.get(pid).campaigns.push({name:item.campaign.name,type:item.campaign.type,campaignId:entry.campaignId||null,state:entry.payload?.groups?.[0]?.campaigns?.[0]?.state||entry.creationState||'paused'});
   }
   return [...byProduct.values()];
 }
@@ -1264,14 +1264,14 @@ function claimAssistantRuntime(win,channel){
 
 
 const BACKUP_KIND='lingxing-ads-assistant-backup';
-const MAX_BACKUP_BYTES=12*1024*1024;
+const MAX_BACKUP_BYTES=36*1024*1024;
 const backupPick=(value,keys)=>Object.fromEntries(keys.filter(k=>value?.[k]!==undefined).map(k=>[k,value[k]]));
 // Chrome storage can reorder object keys. Compare data, then verify the original
 // fingerprint using the canonical payload produced by the shared builder.
 const backupCanonical=value=>Array.isArray(value)?value.map(backupCanonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,backupCanonical(value[key])])):value;
 async function validateBackup(value,scope,cryptoApi=globalThis.crypto){
   if(value?.kind!==BACKUP_KIND||value.schema!==1||value.scope!==scope||!/^[a-f0-9]{64}$/.test(scope||''))throw new Error('备份不属于当前领星账号，或文件格式不正确');
-  if(value.model!==MODEL_VERSION||!Array.isArray(value.entries)||value.entries.length>5000)throw new Error('备份版本或创建记录格式不兼容');
+  if(value.model!==MODEL_VERSION||!Array.isArray(value.entries)||value.entries.length>20000)throw new Error('备份版本或创建记录格式不兼容');
   if(new TextEncoder().encode(JSON.stringify(value)).length>MAX_BACKUP_BYTES)throw new Error('备份文件过大，请保留原文件并联系管理员');
   const draft=value.draft?previewSnapshot(restorePreview(value.draft)):null;
   const entries=[],seen=new Set();
@@ -1281,11 +1281,15 @@ async function validateBackup(value,scope,cryptoApi=globalThis.crypto){
     if(!g||!Array.isArray(g.targets))throw new Error('备份中的活动结构不完整');
     item.campaign={...backupPick(c,['type','name','budget','currency','bidding','audienceAdjustment']),placements:backupPick(c.placements,['top','rest','product']),groups:[{...backupPick(g,['name','defaultBid']),products:(g.products||[]).map(p=>backupPick(p,['msku','asin'])),targets:g.targets.map(t=>backupPick(t,['type','value','bid','state']))}]};
     validateCreationItem(item);
-    const payload=buildCreationPayload(item,{state:saved.payload?.groups?.[0]?.campaigns?.[0]?.state,startDate:saved.payload?.start_date});
-    if(JSON.stringify(backupCanonical(payload))!==JSON.stringify(backupCanonical(saved.payload))||await executionFingerprint(payload,cryptoApi)!==saved.payloadHash||saved.key!==executionKey(item)||seen.has(saved.key))throw new Error('备份中的创建记录校验失败');
+    const hasPayload=Boolean(saved.payload);
+    if(!hasPayload&&saved.status!=='complete')throw new Error('备份中的创建记录校验失败');
+    const creationState=hasPayload?saved.payload?.groups?.[0]?.campaigns?.[0]?.state:saved.creationState;
+    const startDate=hasPayload?saved.payload?.start_date:saved.startDate;
+    const payload=buildCreationPayload(item,{state:creationState,startDate});
+    if((hasPayload&&JSON.stringify(backupCanonical(payload))!==JSON.stringify(backupCanonical(saved.payload)))||await executionFingerprint(payload,cryptoApi)!==saved.payloadHash||saved.key!==executionKey(item)||seen.has(saved.key))throw new Error('备份中的创建记录校验失败');
     if(!['checking','submitting','not_sent','submitted','unknown','failed','review','complete'].includes(saved.status))throw new Error('备份中的创建状态无效');
     seen.add(saved.key);
-    const entry={...backupPick(saved,['key','payloadHash','startedAt','updatedAt','campaignId','adGroupId','groupUuid','transactionUuid','adIds']),item,payload,status:['checking','submitting','not_sent'].includes(saved.status)?'unknown':saved.status,message:'从本地备份恢复，请检查创建结果',accepted:saved.accepted===true};
+    const entry={...backupPick(saved,['key','payloadHash','startedAt','updatedAt','campaignId','adGroupId','groupUuid','transactionUuid','adIds']),item,payload,creationState,startDate,status:['checking','submitting','not_sent'].includes(saved.status)?'unknown':saved.status,message:'从本地备份恢复，请检查创建结果',accepted:saved.accepted===true};
     entries.push(entry);
   }
   return {kind:BACKUP_KIND,schema:1,model:MODEL_VERSION,scope,draft,entries,exportedAt:typeof value.exportedAt==='string'?value.exportedAt:''};
@@ -1889,27 +1893,64 @@ function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
   return {open(){wantsOpen=true;entry?.open();},showLauncher(){entry?.show();},dispose(){state.controller?.abort();disposeExecution?.();validationDrawer?.dispose();entry?.dispose();retryQueue.reset();win.clearInterval(ticker);win.removeEventListener('resize',hideStockTooltip);session.dispose();host?.remove();releaseRuntime();}};
 }
 
-function createStorageService(storage,{revision=()=>crypto.randomUUID(),now=()=>new Date().toISOString()}={}){
+const DEFAULT_MAX_PREVIEW_BYTES=4*1024*1024;
+const DEFAULT_MAX_EXECUTION_BYTES=5*1024*1024;
+const DEFAULT_MAX_BACKUP_ENTRIES=20000;
+const storageUtf8Bytes=value=>new TextEncoder().encode(JSON.stringify(value)).length;
+const storagePick=(value,keys)=>Object.fromEntries(keys.filter(k=>value?.[k]!==undefined).map(k=>[k,value[k]]));
+function compactExecutionItem(item){
+  const c=item?.campaign,g=c?.groups?.[0];
+  if(!g||!Array.isArray(g.targets))return item;
+  return {
+    ...storagePick(item,['model','profileId','shop','country','currency','msku','asin','parent','stock']),
+    campaign:{
+      ...storagePick(c,['type','name','budget','currency','bidding','audienceAdjustment']),
+      placements:storagePick(c.placements,['top','rest','product']),
+      groups:[{
+        ...storagePick(g,['name','defaultBid']),
+        products:(g.products||[]).map(p=>storagePick(p,['msku','asin'])),
+        targets:g.targets.map(t=>storagePick(t,['type','value','bid','state']))
+      }]
+    }
+  };
+}
+function compactExecutionEntry(entry){
+  if(!entry||entry.status!=='complete')return entry;
+  const item=compactExecutionItem(entry.item);
+  if(!entry.payload)return {...entry,item};
+  const creationState=entry.payload?.groups?.[0]?.campaigns?.[0]?.state||entry.creationState;
+  const startDate=entry.payload?.start_date||entry.startDate;
+  if(!['paused','enabled'].includes(creationState)||!/^\d{4}-\d{2}-\d{2}$/.test(startDate||''))return {...entry,item};
+  const {payload:_dropped,...rest}=entry;
+  return {...rest,item,creationState,startDate};
+}
+function compactExecutionEntries(entries={}){
+  const out={};
+  for(const [k,v] of Object.entries(entries))out[k]=compactExecutionEntry(v);
+  return out;
+}
+function createStorageService(storage,{revision=()=>crypto.randomUUID(),now=()=>new Date().toISOString(),maxPreviewBytes=DEFAULT_MAX_PREVIEW_BYTES,maxExecutionBytes=DEFAULT_MAX_EXECUTION_BYTES,maxBackupEntries=DEFAULT_MAX_BACKUP_ENTRIES}={}){
   let queue=Promise.resolve();
   async function backup(request){
     const previewKey='ads-preview-v1:'+request.scope,executionKey='ads-execution-v1:'+request.scope;
     const previous=(await storage.get(previewKey))[previewKey]||null;
     const saved=(await storage.get(executionKey))[executionKey]||{entries:{}};
-    if(request.action==='backup_export')return {draft:previous?.draft||null,entries:Object.values(saved.entries),revision:previous?.revision||null};
+    if(request.action==='backup_export')return {draft:previous?.draft||null,entries:Object.values(saved.entries).map(compactExecutionEntry),revision:previous?.revision||null};
     const value=request.backup;
-    if(value?.kind!=='lingxing-ads-assistant-backup'||value.schema!==1||value.scope!==request.scope||!Array.isArray(value.entries)||value.entries.length>5000||(value.draft&&value.draft.schema!==1))throw new Error('本地备份格式无效');
+    if(value?.kind!=='lingxing-ads-assistant-backup'||value.schema!==1||value.scope!==request.scope||!Array.isArray(value.entries)||value.entries.length>maxBackupEntries||(value.draft&&value.draft.schema!==1))throw new Error('本地备份格式无效');
     if((previous?.revision||null)!==(request.revision||null))throw new Error('另一页面已更新预览，请重新导入备份');
-    const entries={...saved.entries};
+    const entries=compactExecutionEntries(saved.entries);
     for(const source of value.entries){
-      if(typeof source.key!=='string'||source.key.length>600||JSON.stringify([String(source.item?.profileId),source.item?.campaign?.name])!==source.key||!/^[a-f0-9]{64}$/.test(source.payloadHash||'')||!source.payload||!['submitted','unknown','failed','review','complete'].includes(source.status))throw new Error('备份创建记录格式无效');
+      const compactedComplete=source.status==='complete'&&!source.payload&&['paused','enabled'].includes(source.creationState)&&/^\d{4}-\d{2}-\d{2}$/.test(source.startDate||'');
+      if(typeof source.key!=='string'||source.key.length>600||JSON.stringify([String(source.item?.profileId),source.item?.campaign?.name])!==source.key||!/^[a-f0-9]{64}$/.test(source.payloadHash||'')||(!source.payload&&!compactedComplete)||!['submitted','unknown','failed','review','complete'].includes(source.status))throw new Error('备份创建记录格式无效');
       const prior=entries[source.key];
       if(prior&&prior.payloadHash!==source.payloadHash)throw new Error('本地已有同名但内容不同的创建记录，未导入');
       // Import never makes a previously submitted/unknown entry eligible to send again.
       if(prior&&!['checking','not_sent'].includes(prior.status))continue;
-      entries[source.key]={...source,owner:'backup-import',revision:revision(),updatedAt:now()};
+      entries[source.key]=compactExecutionEntry({...source,owner:'backup-import',revision:revision(),updatedAt:now()});
     }
     const execution={entries},preview={draft:value.draft||null,revision:revision(),savedAt:value.draft?now():null};
-    if([execution,preview].some(v=>new TextEncoder().encode(JSON.stringify(v)).length>4*1024*1024))throw new Error('备份超过本地保存容量');
+    if(storageUtf8Bytes(preview)>maxPreviewBytes||storageUtf8Bytes(execution)>maxExecutionBytes)throw new Error('备份超过本地保存容量');
     // Save conservative creation claims first. If the next write fails, no claim is lost.
     await storage.set({[executionKey]:execution});
     await storage.set({[previewKey]:preview});
@@ -1939,10 +1980,13 @@ function createStorageService(storage,{revision=()=>crypto.randomUUID(),now=()=>
       if(Array.isArray(request.patch.adIds)&&request.patch.adIds.every(v=>typeof v==='string'))patch.adIds=request.patch.adIds.slice(0,20);
       entry={...prior,...patch,updatedAt:now(),revision:revision()};
     }else throw new Error('不支持的创建记录操作');
-    const next={entries:{...saved.entries,[request.key]:entry}};
-    if(new TextEncoder().encode(JSON.stringify(next)).length>4*1024*1024)throw new Error('本地创建记录空间不足，未继续提交');
+    const nextEntry=compactExecutionEntry(entry);
+    const next={entries:{...compactExecutionEntries(saved.entries),[request.key]:nextEntry}};
+    const nextBytes=storageUtf8Bytes(next);
+    const limit=request.action==='execution_update'?Math.max(maxExecutionBytes,storageUtf8Bytes(saved)+4096):maxExecutionBytes;
+    if(nextBytes>limit)throw new Error('本地创建记录空间不足，未继续提交');
     try{await storage.set({[key]:next});}catch{throw new Error('创建记录无法保存，已停止继续提交');}
-    return request.action==='execution_claim'?{claimed:true,entry}:entry;
+    return request.action==='execution_claim'?{claimed:true,entry:nextEntry}:nextEntry;
   }
   return request=>{
     const run=async()=>{
@@ -1954,7 +1998,7 @@ function createStorageService(storage,{revision=()=>crypto.randomUUID(),now=()=>
       const previous=(await storage.get(key))[key]||null;
       if(request.action==='read')return previous;
       if((previous?.revision||null)!==(request.revision||null))throw new Error('另一页面已更新本地预览，请先导出本页调整，再刷新加载最新版本');
-      if(request.action==='write'&&(request.draft?.schema!==1||new TextEncoder().encode(JSON.stringify(request.draft)).length>4*1024*1024))throw new Error('预览超过本地保存容量，请拆分表格或导出保留');
+      if(request.action==='write'&&(request.draft?.schema!==1||storageUtf8Bytes(request.draft)>maxPreviewBytes))throw new Error('预览超过本地保存容量，请拆分表格或导出保留');
       // Keep a tombstone on clear so a stale tab cannot silently recreate deleted data.
       const result={revision:revision(),savedAt:request.action==='write'?now():null,draft:request.action==='write'?request.draft:null};
       try{await storage.set({[key]:result});}catch{throw new Error('本地存储空间不足或写入失败，请先导出保留，再重试保存');}
@@ -2009,7 +2053,7 @@ function createUserscriptTransport({win,indexedDB=win.indexedDB,locks=win.naviga
     async get(key){const db=await open();return new Promise((resolve,reject)=>{const tx=db.transaction('records','readonly'),request=tx.objectStore('records').get(key);let value;request.onsuccess=()=>{value=request.result;};tx.oncomplete=()=>resolve({[key]:value});tx.onabort=tx.onerror=()=>reject(new Error('本地数据读取失败'));});},
     async set(values){const db=await open();return new Promise((resolve,reject)=>{const tx=db.transaction('records','readwrite');try{const records=tx.objectStore('records');for(const [key,value] of Object.entries(values))records.put(value,key);}catch(error){tx.abort();reject(error);return;}tx.oncomplete=()=>resolve();tx.onabort=tx.onerror=()=>reject(new Error('本地数据保存失败，未继续创建广告'));});}
   };
-  const service=createStorageService(storage),preferences=createLauncherSettings(storage);
+  const service=createStorageService(storage,{maxExecutionBytes:32*1024*1024}),preferences=createLauncherSettings(storage);
   async function locked(run){
     if(!locks?.request)throw new Error('当前浏览器不支持跨页面防重保护，请更新Chrome后重试');
     const controller=new AbortController(),timer=win.setTimeout(()=>controller.abort(),7000);
