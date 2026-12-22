@@ -24,7 +24,7 @@ export function createUserscriptTransport({win,indexedDB=win.indexedDB,locks=win
     async get(key){const db=await open();return new Promise((resolve,reject)=>{const tx=db.transaction('records','readonly'),request=tx.objectStore('records').get(key);let value;request.onsuccess=()=>{value=request.result;};tx.oncomplete=()=>resolve({[key]:value});tx.onabort=tx.onerror=()=>reject(new Error('本地数据读取失败'));});},
     async set(values){const db=await open();return new Promise((resolve,reject)=>{const tx=db.transaction('records','readwrite');try{const records=tx.objectStore('records');for(const [key,value] of Object.entries(values))records.put(value,key);}catch(error){tx.abort();reject(error);return;}tx.oncomplete=()=>resolve();tx.onabort=tx.onerror=()=>reject(new Error('本地数据保存失败，未继续创建广告'));});}
   };
-  const service=createStorageService(storage),preferences=createLauncherSettings(storage);
+  const service=createStorageService(storage,{maxExecutionBytes:32*1024*1024}),preferences=createLauncherSettings(storage);
   async function locked(run){
     if(!locks?.request)throw new Error('当前浏览器不支持跨页面防重保护，请更新Chrome后重试');
     const controller=new AbortController(),timer=win.setTimeout(()=>controller.abort(),7000);

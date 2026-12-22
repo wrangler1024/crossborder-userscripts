@@ -49,7 +49,7 @@ export function completedProductGroups(entries=[]){
     if(entry?.status!=='complete'||!entry.item)continue;
     const item=entry.item,pid=`${item.profileId}:${item.msku}`;
     if(!byProduct.has(pid))byProduct.set(pid,{profileId:item.profileId,shop:item.shop,msku:item.msku,campaigns:[]});
-    byProduct.get(pid).campaigns.push({name:item.campaign.name,type:item.campaign.type,campaignId:entry.campaignId||null,state:entry.payload?.groups?.[0]?.campaigns?.[0]?.state||'paused'});
+    byProduct.get(pid).campaigns.push({name:item.campaign.name,type:item.campaign.type,campaignId:entry.campaignId||null,state:entry.payload?.groups?.[0]?.campaigns?.[0]?.state||entry.creationState||'paused'});
   }
   return [...byProduct.values()];
 }
