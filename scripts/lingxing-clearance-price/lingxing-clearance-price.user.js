@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 FBA 售价试算
 // @namespace    crossborder-userscripts/lingxing-clearance-price
-// @version      0.2.11
+// @version      0.2.12
 // @description  在领星 Listing 按实际在库成本试算 FBA 清货保本价、回款价和新品售价
 // @author       Samforo
 // @homepageURL  https://github.com/wrangler1024/crossborder-userscripts/tree/main/scripts/lingxing-clearance-price
@@ -372,6 +372,13 @@
     return false;
   }
 
+  function matchesNativeMarket(market, nativeCountry, marketplace, translate) {
+    if (!nativeCountry) return false;
+    if (!marketplace) return true;
+    if (marketplace === market || marketplace === nativeCountry) return true;
+    return typeof translate === 'function' && nativeCountry === translate(`fba.${marketplace}`);
+  }
+
   async function findListing(vm, sid, msku, current) {
     const parent = vm.$parent;
     let row;
@@ -392,8 +399,8 @@
     const marketplace = vm.ListingTrialData?.marketplace;
     const nativeCountry = vm.countryList?.[market];
     if (!(mid > 0) || !row.fnsku || !currency) throw new Error('Listing 缺少站点、FNSKU 或币种');
-    if (!nativeCountry || vm.country_currency !== currency ||
-        (marketplace && typeof vm.$t === 'function' && nativeCountry !== vm.$t(`fba.${marketplace}`))) {
+    if (vm.country_currency !== currency ||
+        !matchesNativeMarket(market, nativeCountry, marketplace, typeof vm.$t === 'function' ? vm.$t.bind(vm) : null)) {
       throw new Error('该商城尚无与 Listing 一致的领星原生试算站点或币种');
     }
     const currentPrice = number(row.landed_price || row.price);
@@ -860,7 +867,7 @@
   }
 
   if (typeof module === 'object' && module.exports) {
-    module.exports = { clearanceProfiles, newProductProfiles, stockCosts, recoveryCosts, lotsFromLedger, commissionPolicy, quote, waitForProduct, isClearanceTemplate, isRateSourceOption, resultFingerprint, findListingTrialComponent };
+    module.exports = { clearanceProfiles, newProductProfiles, stockCosts, recoveryCosts, lotsFromLedger, commissionPolicy, quote, waitForProduct, matchesNativeMarket, isClearanceTemplate, isRateSourceOption, resultFingerprint, findListingTrialComponent };
     return;
   }
 

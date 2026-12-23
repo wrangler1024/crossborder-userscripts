@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { clearanceProfiles, newProductProfiles, stockCosts, recoveryCosts, lotsFromLedger, commissionPolicy, quote, waitForProduct, isClearanceTemplate, isRateSourceOption, resultFingerprint, findListingTrialComponent } = require('./lingxing-clearance-price.user.js');
+const { clearanceProfiles, newProductProfiles, stockCosts, recoveryCosts, lotsFromLedger, commissionPolicy, quote, waitForProduct, matchesNativeMarket, isClearanceTemplate, isRateSourceOption, resultFingerprint, findListingTrialComponent } = require('./lingxing-clearance-price.user.js');
 
 test('locates the Listing calculator behind the dialog transition wrapper', () => {
   const trial = { $options: { name: 'TrialAddPage' }, beFrom: 'Listing' };
@@ -262,4 +262,23 @@ test('recognizes the historical rate-source option by ID or rendered name withou
   assert.equal(isRateSourceOption(sources, undefined, '\n CA FBA 清货保本价   头程按实填 \n'), true);
   assert.equal(isRateSourceOption(sources, 2, '普通利润试算'), false);
   assert.equal(isRateSourceOption([], 53, sources[0].template_name), false);
+});
+
+test('matches native calculator markets whether ListingTrialData passes a site code or localized name', () => {
+  const zhTranslate = key => ({ 'fba.阿联酋': '阿联酋', 'fba.加拿大': '加拿大', 'fba.波兰': '波兰' }[key] ?? key);
+  const enTranslate = key => ({ 'fba.阿联酋': 'UAE', 'fba.加拿大': 'Canada', 'fba.波兰': 'Poland' }[key] ?? key);
+
+  assert.equal(matchesNativeMarket('AE', '阿联酋', 'AE', zhTranslate), true);
+  assert.equal(matchesNativeMarket('CA', '加拿大', 'CA', zhTranslate), true);
+  assert.equal(matchesNativeMarket('AU', '澳洲', 'AU', zhTranslate), true);
+  assert.equal(matchesNativeMarket('UK', '英国', 'UK', zhTranslate), true);
+  assert.equal(matchesNativeMarket('AE', 'UAE', 'AE', enTranslate), true);
+  assert.equal(matchesNativeMarket('AE', '阿联酋', '阿联酋', zhTranslate), true);
+  assert.equal(matchesNativeMarket('AE', 'UAE', '阿联酋', enTranslate), true);
+  assert.equal(matchesNativeMarket('AE', '阿联酋', '', zhTranslate), true);
+
+  assert.equal(matchesNativeMarket('US', '美国', 'PL', zhTranslate), false);
+  assert.equal(matchesNativeMarket('US', '美国', '波兰', zhTranslate), false);
+  assert.equal(matchesNativeMarket('US', 'US', 'PL', null), false);
+  assert.equal(matchesNativeMarket('PL', undefined, 'PL', zhTranslate), false);
 });
