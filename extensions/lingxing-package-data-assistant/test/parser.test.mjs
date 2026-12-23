@@ -51,6 +51,28 @@ test('legacy fallback refuses ambiguous non-ASCII matching keys and invalid cont
   assert.throws(() => parseReportBytes(Buffer.from(text, 'latin1')), /特殊字符/);
   assert.throws(() => parseReportBytes(Buffer.from(text.replace('SKU-é', 'SKU-001').replace('title', 'title\x81'), 'latin1')), /编码无法识别/);
 });
+test('Shift_JIS APAC report decodes localized market header while keeping strict key and control guards', () => {
+  const sjisHeader = Buffer.concat([Buffer.from('SKU\tasin\tfnsku\t'), Buffer.from([0x3f, 0x3f, 0x3f, 0x8f, 0xa4, 0x8f, 0xe9]), Buffer.from('\tproduct-name\tlongest-side\tmedian-side\tshortest-side\tunit-of-dimension\titem-package-weight\tunit-of-weight\r\n')]);
+  const validRow = Buffer.from('AMZ-AU-001\tB0TEST0001\tX0TEST0001\tAU\tSample Item\t15.01\t5.0\t0.99\tcentimeters\t13.61\tgrams\r\n');
+  const report = parseReportBytes(Buffer.concat([sjisHeader, validRow]), { filename: 'FeePreview.txt' });
+  assert.equal(report.encoding, 'shift_jis'); assert.equal(report.marketField, '???商城');
+  assert.equal(report.rows[0].market, 'AU'); assert.equal(report.rows[0].msku, 'AMZ-AU-001');
+  assert.deepEqual(report.rows[0].values, ['15.01', '5.00', '0.99', '13.6100']); assert.deepEqual(report.rows[0].errors, []);
+  const nonAsciiSku = Buffer.concat([sjisHeader, Buffer.from('AMZ-'), Buffer.from([0x8f, 0xa4]), Buffer.from('\tB0TEST0001\tX0TEST0001\tAU\tSample\t15\t5\t1\tcm\t13\tg\r\n')]);
+  assert.throws(() => parseReportBytes(nonAsciiSku), /特殊字符/);
+  const brokenSjis = Buffer.concat([sjisHeader, Buffer.from('AMZ-AU-001\tB0TEST0001\tX0TEST0001\tAU\tbad'), Buffer.from([0x8f]), Buffer.from('\t15\t5\t1\tcm\t13\tg\r\n')]);
+  assert.throws(() => parseReportBytes(brokenSjis), /编码无法识别/);
+  const nulSjis = Buffer.concat([sjisHeader, Buffer.from('AMZ-AU-001\tB0TEST0001\tX0TEST0001\tAU\tbad\x00name\t15\t5\t1\tcm\t13\tg\r\n')]);
+  assert.throws(() => parseReportBytes(nulSjis), /编码无法识别/);
+});
+test('UTF-8 localized market header maps marketplace values and rejects duplicate market columns', () => {
+  const localizedHeaders = HEADERS.map(h => h === 'amazon-store' ? '亚马逊商城' : h);
+  const text = [localizedHeaders, ['AMZ-001', 'B0TEST0001', 'X0TEST0001', 'AU', 'Sample', '15', '10', '3', 'centimeters', '90', 'grams']].map(r => r.join('\t')).join('\n');
+  const report = parseReportBytes(Buffer.from(text, 'utf8'));
+  assert.equal(report.encoding, 'utf-8'); assert.equal(report.marketField, '亚马逊商城'); assert.equal(report.rows[0].market, 'AU');
+  const dup = [[...HEADERS, '亚马逊商城'], ['AMZ-001', 'B0TEST0001', '', 'AU', 'Sample', '15', '10', '3', 'cm', '90', 'g', 'AU']].map(r => r.join('\t')).join('\n');
+  assert.throws(() => parseReportText(dup), /重复站点表头/);
+});
 test('duplicate headers and missing unit columns fail at the file level', () => {
   assert.throws(() => parseReportText('sku,sku\nx,x'), /重复表头/);
   assert.throws(() => parseReportText('sku,asin\nx,B0TEST0001'), /缺少报表字段/);

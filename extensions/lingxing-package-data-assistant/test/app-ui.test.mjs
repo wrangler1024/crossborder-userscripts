@@ -70,6 +70,21 @@ test('legacy CSV reaches the existing pairing flow with original file hash and n
   assert.match(ui.root.getElementById('main').textContent, /LOCAL-001/);
   assert.equal(app.state.currentBatch, null); dom.window.close();
 });
+test('Shift_JIS APAC report pairs local market rows and skips foreign rows via localized market header', async () => {
+  const client = testClient(), original = client.listings; let queried;
+  client.listings = async (store, mskus) => { queried = mskus; return original(store, mskus); };
+  const { app, ui, dom } = setup({ client }); await app.initialize();
+  const header = Buffer.concat([Buffer.from('SKU\tasin\tfnsku\t'), Buffer.from([0x3f, 0x3f, 0x3f, 0x8f, 0xa4, 0x8f, 0xe9]), Buffer.from('\tproduct-name\tlongest-side\tmedian-side\tshortest-side\tunit-of-dimension\titem-package-weight\tunit-of-weight\r\n')]);
+  const body = Buffer.from(['AMZ-001\tB0TEST0001\tX0TEST0001\tUK\tLocal Item\t15\t10\t3\tcentimeters\t90.125\tgrams', 'AMZ-FOREIGN\tB0TEST0002\tX0TEST0002\tUS\tForeign Item\t15\t10\t3\tcentimeters\t95\tgrams'].join('\r\n'));
+  const bytes = Buffer.concat([header, body]);
+  await app.importReport(new File([bytes], 'FeePreview.txt'), STORE.id, '2026-12-23');
+  assert.equal(app.state.report.encoding, 'shift_jis'); assert.equal(app.state.report.marketField, '???商城');
+  assert.equal(app.state.report.fileHash, createHash('sha256').update(bytes).digest('hex'));
+  assert.deepEqual(queried, ['AMZ-001']); assert.equal(app.state.checked.size, 1);
+  assert.equal(app.state.records[0].localSku, 'LOCAL-001');
+  assert.equal(app.state.records[1].status.key, 'skipped');
+  assert.match(ui.root.getElementById('main').textContent, /LOCAL-001/); dom.window.close();
+});
 test('initial loading does not leave static toolbar controls disabled, and user must acknowledge actual update confirmation', async () => {
   const { app, ui, dom } = setup(); await app.initialize(); assert.equal(ui.root.querySelector('button[data-action=import]').disabled, false);
   await app.importReport(file(), STORE.id, '2026-11-01'); ui.open(); ui.root.querySelector('button[data-action=confirm]').click();

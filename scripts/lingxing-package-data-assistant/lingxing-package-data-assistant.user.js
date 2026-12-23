@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FBA 包装数据维护助手
 // @namespace    crossborder-userscripts/lingxing-package-data-assistant
-// @version      0.1.6
+// @version      0.1.7
 // @description  从费用预估报告自动匹配领星已有配对关系，核对后维护包装尺寸和单品毛重
 // @match        https://erp.lingxing.com/erp/*
 // @run-at       document-idle
@@ -44,7 +44,7 @@ const { marketCode } = __require("identity.mjs");
 const { pendingProductIds, newBatch } = __require("journal.mjs");
 const { updateWorkbook, csvText, saveBlob } = __require("workbook.mjs");
 const { preflight, executeBatch, verifyBatch } = __require("execution.mjs");
-const APP_VERSION = '0.1.6';
+const APP_VERSION = '0.1.7';
 function validReportDate(date) { return /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(date)) && new Date(date + 'T00:00:00Z').toISOString().slice(0, 10) === date; }
 async function fileDigest(bytes, cryptoObject = crypto) {
   return [...new Uint8Array(await cryptoObject.subtle.digest('SHA-256', bytes))].map(n => n.toString(16).padStart(2, '0')).join('');
@@ -563,6 +563,9 @@ const { normalizePackage } = __require("units.mjs");
 const REPORT_SOURCE = '亚马逊费用预估';
 const MAX_REPORT_ROWS = 500;
 const REQUIRED = ['sku', 'asin', 'longest-side', 'median-side', 'shortest-side', 'unit-of-dimension', 'unit-of-weight'];
+const MARKET_HEADERS = ['amazon-store', '亚马逊商城', '???商城'];
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+const UNICODE_ENCODINGS = new Set(['utf-8', 'utf-16le', 'utf-16be']);
 function parseDelimited(text, delimiter) {
   const rows = []; let row = [], field = '', quoted = false, closed = false, line = 1, startLine = 1;
   for (let i = 0; i < text.length; i++) {
@@ -597,13 +600,16 @@ function reportFromRows(input, metadata = {}) {
   if (new Set(nonempty).size !== nonempty.length) throw new Error('报表存在重复表头，请使用亚马逊原始报告');
   const missing = REQUIRED.filter(h => !headers.includes(h));
   const weightFields = ['item-package-weight', 'item-weight'].filter(h => headers.includes(h));
+  const marketFields = MARKET_HEADERS.filter(h => headers.includes(h));
+  if (marketFields.length > 1) throw new Error('报表存在重复站点表头，请使用亚马逊原始报告');
+  const marketField = marketFields[0] || '';
   if (!weightFields.length) missing.push('item-package-weight / item-weight');
   if (missing.length) throw new Error('缺少报表字段：' + missing.join('、'));
   if (input.length - 1 > MAX_REPORT_ROWS) throw new Error('首版每批最多 ' + MAX_REPORT_ROWS + ' 条，请分批导入');
   const index = Object.fromEntries(headers.map((h, i) => [h, i]));
   const records = input.slice(1).map(row => {
     const get = key => String(row.cells[index[key]] ?? '');
-    const record = { key: 'line-' + row.line, line: row.line, msku: get('sku'), asin: get('asin'), fnsku: get('fnsku'), market: get('amazon-store'), title: get('product-name'), raw: [get('longest-side'), get('median-side'), get('shortest-side'), get(weightFields[0])], dimensionUnit: get('unit-of-dimension'), weightUnit: get('unit-of-weight'), values: null, errors: [], errorKind: '' };
+    const record = { key: 'line-' + row.line, line: row.line, msku: get('sku'), asin: get('asin'), fnsku: get('fnsku'), market: marketField ? get(marketField) : '', title: get('product-name'), raw: [get('longest-side'), get('median-side'), get('shortest-side'), get(weightFields[0])], dimensionUnit: get('unit-of-dimension'), weightUnit: get('unit-of-weight'), values: null, errors: [], errorKind: '' };
     if (row.cells.length !== headers.length) record.errors.push('列数与表头不一致');
     if (!record.msku || record.msku !== record.msku.trim() || /^[+-]?\d+(?:\.\d+)?e[+-]?\d+$/i.test(record.msku)) record.errors.push('MSKU 为空、存在首尾空格或疑似被科学计数法改写');
     if (row.numericIdentity) record.errors.push('SKU / ASIN / FNSKU 被保存为数字，请改用亚马逊原始 TXT / CSV');
@@ -618,7 +624,7 @@ function reportFromRows(input, metadata = {}) {
     }
     return record;
   });
-  return { source: REPORT_SOURCE, headers, weightField: weightFields[0], ...metadata, rows: records };
+  return { source: REPORT_SOURCE, headers, weightField: weightFields[0], marketField, ...metadata, rows: records };
 }
 function parseReportText(text, metadata = {}) {
   if (typeof text !== 'string' || text.includes('\uFFFD')) throw new Error('报告编码无法识别，请使用 UTF-8 原始文件');
@@ -640,11 +646,17 @@ function parseReportBytes(bytes, metadata = {}) {
     if (bomEncoding) throw new Error('文件编码损坏，请重新导出原始报告或另存为 UTF-8 CSV');
     encoding = 'windows-1252';
     text = new TextDecoder(encoding, { fatal: true }).decode(b);
+    if (CONTROL_CHARS.test(text)) {
+      try {
+        const sjis = new TextDecoder('shift_jis', { fatal: true }).decode(b);
+        if (!CONTROL_CHARS.test(sjis)) { encoding = 'shift_jis'; text = sjis; }
+      } catch {}
+    }
   }
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(text)) throw new Error('文件编码无法识别，请另存为 UTF-8 CSV 后导入');
+  if (CONTROL_CHARS.test(text)) throw new Error('文件编码无法识别，请另存为 UTF-8 CSV 后导入');
   const report = parseReportText(text, { ...metadata, encoding });
   // Legacy encodings can be ambiguous. Never guess non-ASCII matching keys.
-  if (encoding === 'windows-1252' && report.rows.some(row => [row.msku, row.asin, row.fnsku].some(value => /[^\x20-\x7e]/.test(value)))) throw new Error('非 UTF-8 文件的 SKU / ASIN / FNSKU 含特殊字符，请另存为 UTF-8 CSV 后导入');
+  if (!UNICODE_ENCODINGS.has(encoding) && report.rows.some(row => [row.msku, row.asin, row.fnsku].some(value => /[^\x20-\x7e]/.test(value)))) throw new Error('非 UTF-8 文件的 SKU / ASIN / FNSKU 含特殊字符，请另存为 UTF-8 CSV 后导入');
   return report;
 }
 function parseReportWorkbook(XLSX, bytes, metadata = {}) {
