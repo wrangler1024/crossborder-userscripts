@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.2.1
-// @description  在领星「销售 → Listing」页面一键开展全量精铺测款诊断：基于开售时间、首单时间、真实日均销量、广告花费与可售/在途库存，输出同龄 7/14 天破零率、店铺横向对比、四象限与沉默款分级预警清单，并支持一键导出双 Sheet Excel 与 CSV（只读，范围以登录账号权限为准）。
+// @version      0.3.0
+// @description  在领星「销售 → Listing」页面一键开展全量精铺测款与库存库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、可售/在途库存与 FBA 库龄分段，输出同龄 7/14 天破零率、店铺横向对比、四象限沉默款预警及库龄结构与超龄预警清单，并支持一键导出多 Sheet Excel 与 CSV（只读，范围以登录账号权限为准）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
 // @run-at       document-idle
@@ -17,8 +17,11 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.2.1';
+  const SCRIPT_VERSION = '0.3.0';
   const LISTING_PAGE_SIZE = 200;
+  const FBA_AGE_PAGE_SIZE = 2000;
+  const AGE_CLEARANCE_LINE = 60;
+  const AGE_FINANCIAL_LINE = 90;
 
   const DEFAULT_CONFIG = {
     warnDays: 7,
@@ -47,6 +50,26 @@
     stocked: { label: '有货待同步', tone: 'missing_onsale', advice: '已有可售库存，等待开售时间同步，持续缺失请复核' },
     inbound: { label: '在途待上架', tone: 'steady_order', advice: '当前无可售库存，跟进入仓及接收进度' },
     idle: { label: '无货待核', tone: 'no_stock_idle', advice: '暂无可售及在途库存，核对发货安排和历史库存' },
+  };
+
+  const AGE_BUCKETS_META = [
+    { key: 'b0_30', costKey: 'cost0_30', label: '0–30 天', floor: 1, tone: 'age_fresh' },
+    { key: 'b31_60', costKey: 'cost31_60', label: '31–60 天', floor: 31, tone: 'age_watch' },
+    { key: 'b61_90', costKey: 'cost61_90', label: '61–90 天', floor: 61, tone: 'age_danger' },
+    { key: 'b91_180', costKey: 'cost91_180', label: '91–180 天', floor: 91, tone: 'age_over90' },
+    { key: 'b181_270', costKey: 'cost181_270', label: '181–270 天', floor: 181, tone: 'age_over90' },
+    { key: 'b271_365', costKey: 'cost271_365', label: '271–365 天', floor: 271, tone: 'age_over90' },
+    { key: 'b365_plus', costKey: 'cost365_plus', label: '365 天+', floor: 366, tone: 'age_over90' },
+  ];
+
+  const AGE_RISK_META = {
+    over_90: { label: '已超90天(扣毛利)', tone: 'age_over90', order: 1 },
+    danger_61_90: { label: '61–90天清货攻坚', tone: 'age_danger', order: 2 },
+    warn_31_60_stalled: { label: '31–60天零单/滞销', tone: 'age_warn_stalled', order: 3 },
+    warn_31_60_slow: { label: '31–60天预计超90天', tone: 'age_watch', order: 4 },
+    watch_31_60_ok: { label: '31–60天正常动销', tone: 'steady_order', order: 5 },
+    fresh_0_30: { label: '0–30天安全期', tone: 'age_fresh', order: 6 },
+    no_age_data: { label: '暂无库龄库存', tone: 'no_stock_idle', order: 7 },
   };
 
   function pendingReason(row, hasOrder) {
@@ -502,6 +525,576 @@
     return `${(ratio * 100).toFixed(1)}%`;
   }
 
+  function parseOptionalNumber(val) {
+    if (val === null || val === undefined || val === '') return null;
+    const text = String(val).trim();
+    if (!text || text.includes('*') || text === '--' || text === '—') return null;
+    const n = Number(text.replace(/,/g, ''));
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function parseNonNegInt(val) {
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  }
+
+  function sumNullableCosts(vals) {
+    let seen = false;
+    let sum = 0;
+    for (const v of vals) {
+      if (v !== null && v !== undefined && Number.isFinite(v)) {
+        seen = true;
+        sum += v;
+      }
+    }
+    return seen ? Number(sum.toFixed(2)) : null;
+  }
+
+  function fmtRmb(val) {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+    if (Math.abs(val) >= 10000) return `¥${(val / 10000).toFixed(2)}万`;
+    return `¥${val.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
+  }
+
+  function fmtRmbExact(val) {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+    return `¥${val.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  function extractPrincipalFromFba(raw, sellerName) {
+    if (Array.isArray(raw.asin_principal_list) && raw.asin_principal_list.length) {
+      const names = raw.asin_principal_list
+        .map((item) => (typeof item === 'string' ? item : (item && (item.realname || item.name || item.user_name)) || ''))
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (names.length) return names.join('、');
+    }
+    if (Array.isArray(raw.asin_principal_arr) && raw.asin_principal_arr.length) {
+      const names = raw.asin_principal_arr.map((s) => String(s || '').trim()).filter(Boolean);
+      if (names.length) return names.join('、');
+    }
+    return extractOwnerFromStoreName(sellerName);
+  }
+
+  function normalizeFbaAgeRow(raw, sellerMap) {
+    const sid = Number(raw.sid || raw.store_id || 0);
+    const sMeta = sellerMap && typeof sellerMap.get === 'function' ? sellerMap.get(sid) : null;
+    const sellerName = String(raw.seller_name || (sMeta && sMeta.name) || (sid ? `sid:${sid}` : '')).trim();
+    const country = String((sMeta && sMeta.country) || raw.country || '').trim();
+    const msku = String(raw.seller_sku || raw.msku || '').trim();
+    const asin = String(raw.asin || '').trim();
+    const fnsku = String(raw.fnsku || '').trim();
+    const b0_30 = parseNonNegInt(raw.inv_age_0_to_30_days);
+    const b31_60 = parseNonNegInt(raw.inv_age_31_to_60_days);
+    const b61_90 = parseNonNegInt(raw.inv_age_61_to_90_days);
+    const b91_180 = parseNonNegInt(raw.inv_age_91_to_180_days);
+    const b181_270 = parseNonNegInt(raw.inv_age_181_to_270_days);
+    const b271_330 = parseNonNegInt(raw.inv_age_271_to_330_days);
+    const b331_365 = parseNonNegInt(raw.inv_age_331_to_365_days);
+    const b271_365 = (b271_330 + b331_365) > 0 ? (b271_330 + b331_365) : parseNonNegInt(raw.inv_age_271_to_365_days);
+    const b365_plus = parseNonNegInt(raw.inv_age_365_plus_days);
+
+    const cost0_30 = parseOptionalNumber(raw.inv_age_0_to_30_price);
+    const cost31_60 = parseOptionalNumber(raw.inv_age_31_to_60_price);
+    const cost61_90 = parseOptionalNumber(raw.inv_age_61_to_90_price);
+    const cost91_180 = parseOptionalNumber(raw.inv_age_91_to_180_price);
+    const cost181_270 = parseOptionalNumber(raw.inv_age_181_to_270_price);
+    const cost271_330 = parseOptionalNumber(raw.inv_age_271_to_330_price);
+    const cost331_365 = parseOptionalNumber(raw.inv_age_331_to_365_price);
+    const cost271_365 = (cost271_330 !== null || cost331_365 !== null)
+      ? sumNullableCosts([cost271_330, cost331_365])
+      : parseOptionalNumber(raw.inv_age_271_to_365_price);
+    const cost365_plus = parseOptionalNumber(raw.inv_age_365_plus_price);
+
+    const ageTotalQty = b0_30 + b31_60 + b61_90 + b91_180 + b181_270 + b271_365 + b365_plus;
+    const ageTotalCost = sumNullableCosts([cost0_30, cost31_60, cost61_90, cost91_180, cost181_270, cost271_365, cost365_plus]);
+    const totalStockCost = parseOptionalNumber(raw.total_cost);
+    const sellThroughRaw = parseOptionalNumber(raw.sell_through);
+    const sellThrough = (sellThroughRaw !== null && sellThroughRaw >= 0) ? sellThroughRaw : null;
+    const inbound = parseNonNegInt(raw.afn_inbound_working_quantity)
+      + parseNonNegInt(raw.afn_inbound_shipped_quantity)
+      + parseNonNegInt(raw.afn_inbound_receiving_quantity);
+    const recommendedAction = String(raw.recommended_action || '').trim();
+
+    return {
+      sid,
+      seller_name: sellerName,
+      country,
+      msku,
+      asin,
+      fnsku,
+      local_sku: String(raw.sku || raw.local_sku || '').trim(),
+      local_name: String(raw.product_name || raw.local_name || '').trim(),
+      image: httpsUrl(raw.small_image_url || raw.pic_url),
+      principal: extractPrincipalFromFba(raw, sellerName),
+      sellable: parseNonNegInt(raw.afn_fulfillable_quantity),
+      availableTotal: parseNonNegInt(raw.available_total),
+      reserved: parseNonNegInt(raw.afn_reserved_quantity),
+      inbound,
+      unsellable: parseNonNegInt(raw.afn_unsellable_quantity),
+      b0_30,
+      b31_60,
+      b61_90,
+      b91_180,
+      b181_270,
+      b271_365,
+      b365_plus,
+      ageTotalQty,
+      cost0_30,
+      cost31_60,
+      cost61_90,
+      cost91_180,
+      cost181_270,
+      cost271_365,
+      cost365_plus,
+      ageTotalCost,
+      totalStockCost,
+      historicalDos: parseOptionalNumber(raw.historical_days_of_supply),
+      shortTermDos: parseOptionalNumber(raw.short_term_historical_days_of_supply),
+      longTermDos: parseOptionalNumber(raw.long_term_historical_days_of_supply),
+      sellThrough,
+      excessQty: parseNonNegInt(raw.estimated_excess_quantity),
+      nextMonthStorageFee: parseOptionalNumber(raw.estimated_storage_cost_next_month),
+      healthStatus: String(raw.fba_inventory_level_health_status || '').trim(),
+      lowInvFee: String(raw.low_inventory_level_fee_applied || '').trim(),
+      recommendedAction,
+      isStranded: /stranded/i.test(recommendedAction),
+    };
+  }
+
+  function indexFbaAgeRows(rawList, sellerMap) {
+    const map = new Map();
+    const visit = (item) => {
+      if (!item || typeof item !== 'object') return;
+      const norm = normalizeFbaAgeRow(item, sellerMap);
+      if (norm.sid && norm.msku) {
+        const key = `${norm.sid}|${norm.msku}`;
+        const prev = map.get(key);
+        if (!prev || norm.ageTotalQty > prev.ageTotalQty || (norm.ageTotalQty === prev.ageTotalQty && norm.availableTotal > prev.availableTotal)) {
+          map.set(key, norm);
+        }
+      }
+      if (Array.isArray(item.children)) {
+        for (const ch of item.children) visit(ch);
+      }
+    };
+    for (const row of (rawList || [])) visit(row);
+    return map;
+  }
+
+  function diagnoseInventoryAgeRow(listingRow, fbaRow, isExtraFba = false) {
+    const f = fbaRow || null;
+    const b0_30 = f ? f.b0_30 : 0;
+    const b31_60 = f ? f.b31_60 : 0;
+    const b61_90 = f ? f.b61_90 : 0;
+    const b91_180 = f ? f.b91_180 : 0;
+    const b181_270 = f ? f.b181_270 : 0;
+    const b271_365 = f ? f.b271_365 : 0;
+    const b365_plus = f ? f.b365_plus : 0;
+    const ageTotalQty = b0_30 + b31_60 + b61_90 + b91_180 + b181_270 + b271_365 + b365_plus;
+    const age91PlusQty = b91_180 + b181_270 + b271_365 + b365_plus;
+    const age61PlusQty = b61_90 + age91PlusQty;
+    const age31PlusQty = b31_60 + age61PlusQty;
+
+    const cost0_30 = f ? f.cost0_30 : null;
+    const cost31_60 = f ? f.cost31_60 : null;
+    const cost61_90 = f ? f.cost61_90 : null;
+    const cost91_180 = f ? f.cost91_180 : null;
+    const cost181_270 = f ? f.cost181_270 : null;
+    const cost271_365 = f ? f.cost271_365 : null;
+    const cost365_plus = f ? f.cost365_plus : null;
+    const ageTotalCost = f ? f.ageTotalCost : null;
+    const age91PlusCost = f ? sumNullableCosts([cost91_180, cost181_270, cost271_365, cost365_plus]) : null;
+    const age61PlusCost = f ? sumNullableCosts([cost61_90, age91PlusCost]) : null;
+    const totalStockCost = f ? f.totalStockCost : null;
+
+    let oldestBucketKey = '';
+    let oldestBucketLabel = '无库龄库存';
+    let oldestBucketFloor = null;
+    for (let i = AGE_BUCKETS_META.length - 1; i >= 0; i--) {
+      const m = AGE_BUCKETS_META[i];
+      const q = { b0_30, b31_60, b61_90, b91_180, b181_270, b271_365, b365_plus }[m.key];
+      if (q > 0) {
+        oldestBucketKey = m.key;
+        oldestBucketLabel = m.label;
+        oldestBucketFloor = m.floor;
+        break;
+      }
+    }
+
+    const base = listingRow || {
+      sid: f.sid,
+      seller_name: f.seller_name,
+      country: f.country,
+      msku: f.msku,
+      asin: f.asin,
+      asin_url: '',
+      local_sku: f.local_sku,
+      local_name: f.local_name,
+      image: f.image,
+      principal: f.principal,
+      on_sale_date: '',
+      first_order_date: '',
+      ageDays: null,
+      hasOrder: false,
+      dailyVelocity: 0,
+      vol14: 0,
+      vol30: 0,
+      spend30: 0,
+      sellable: f.sellable,
+      inbound: f.inbound,
+      reserved: f.reserved,
+      dos: null,
+      currency: '',
+      price: 0,
+      category: 'extra_fba',
+      categoryLabel: f.isStranded ? '无在售(Stranded)' : '停售/未纳入测款',
+    };
+
+    const sellable = listingRow ? listingRow.sellable : f.sellable;
+    const inbound = listingRow ? listingRow.inbound : f.inbound;
+    const reserved = listingRow ? listingRow.reserved : f.reserved;
+    const dailyVelocity = Number(base.dailyVelocity || 0);
+
+    // 结合开售天数与库龄分段下限估算当前库龄，避免低估老批次也避免高估仅 0-30 天的新批。
+    let estCurrentAgeDays = null;
+    let estAgeIsFloor = false;
+    if (oldestBucketFloor !== null) {
+      if (base.ageDays != null) {
+        if (oldestBucketFloor === 1) estCurrentAgeDays = Math.min(base.ageDays, 30);
+        else if (oldestBucketFloor === 31) estCurrentAgeDays = Math.min(Math.max(base.ageDays, 31), 60);
+        else if (oldestBucketFloor === 61) estCurrentAgeDays = Math.min(Math.max(base.ageDays, 61), 90);
+        else estCurrentAgeDays = Math.max(base.ageDays, oldestBucketFloor);
+      } else {
+        estCurrentAgeDays = oldestBucketFloor;
+        estAgeIsFloor = true;
+      }
+    }
+
+    let projectedSelloutAge = null;
+    let selloutStalled = false;
+    if (ageTotalQty > 0 && estCurrentAgeDays !== null) {
+      if (dailyVelocity > 0) {
+        projectedSelloutAge = Math.round(estCurrentAgeDays + ageTotalQty / dailyVelocity);
+      } else if (isExtraFba || oldestBucketFloor >= 31 || (base.ageDays != null && base.ageDays >= 7)) {
+        selloutStalled = true;
+      }
+    }
+
+    const willExceed90 = age91PlusQty > 0
+      || selloutStalled
+      || (projectedSelloutAge !== null && projectedSelloutAge > AGE_FINANCIAL_LINE);
+
+    let ageRisk = 'no_age_data';
+    let ageAdvice = '';
+    const strandedNote = f && f.isStranded ? '（亚马逊提示无在售/Stranded，先修复可售状态或移除）' : '';
+
+    if (age91PlusQty > 0) {
+      ageRisk = 'over_90';
+      ageAdvice = `已有 ${age91PlusQty} 件超 90 天（计入财务扣毛利），立即建移除/弃置单或极限清仓${strandedNote}`;
+    } else if (b61_90 > 0) {
+      ageRisk = 'danger_61_90';
+      ageAdvice = `已有 ${b61_90} 件进入 61–90 天（已过 60 天清货启动线），立即启动阶梯清货并在 90 天前处置尾货${strandedNote}`;
+    } else if (b31_60 > 0) {
+      if (isExtraFba || !base.hasOrder || dailyVelocity <= 0) {
+        ageRisk = 'warn_31_60_stalled';
+        ageAdvice = `31–60 天库存 ${b31_60} 件当前无动销${isExtraFba ? '（停售/未纳入测款）' : ''}，临近 60 天清货线，尽快核查或提前清货${strandedNote}`;
+      } else if (projectedSelloutAge !== null && projectedSelloutAge > AGE_FINANCIAL_LINE) {
+        ageRisk = 'warn_31_60_slow';
+        ageAdvice = `31–60 天库存 ${b31_60} 件，按日均 ${dailyVelocity} 单预计售罄库龄约 ${projectedSelloutAge} 天（超 90 天线），建议促销提速或 60 天前启动清货`;
+      } else {
+        ageRisk = 'watch_31_60_ok';
+        ageAdvice = `31–60 天库存 ${b31_60} 件，按日均 ${dailyVelocity} 单预计约 ${projectedSelloutAge ?? '—'} 天售罄，持续关注 60 天节点`;
+      }
+    } else if (b0_30 > 0) {
+      ageRisk = 'fresh_0_30';
+      if (isExtraFba) {
+        ageAdvice = `0–30 天库存 ${b0_30} 件但未在售，核查上架/链接状态${strandedNote}`;
+      } else if (selloutStalled && base.ageDays != null && base.ageDays >= 14) {
+        ageAdvice = `0–30 天库存 ${b0_30} 件且在售已满 ${base.ageDays} 天仍无动销，防滑入 31–60 天滞销`;
+      } else if (projectedSelloutAge !== null && projectedSelloutAge > AGE_FINANCIAL_LINE && base.ageDays != null && base.ageDays >= 14) {
+        ageAdvice = `0–30 天库存 ${b0_30} 件，按当前日均 ${dailyVelocity} 单预计售罄库龄约 ${projectedSelloutAge} 天，提前关注动销`;
+      } else {
+        ageAdvice = `0–30 天新入库 ${b0_30} 件，处于库龄安全期`;
+      }
+    } else {
+      ageRisk = 'no_age_data';
+      ageAdvice = sellable > 0
+        ? `当前可售 ${sellable} 件但 FBA 库龄分段为 0（可能刚入仓待亚马逊同步快照）`
+        : '当前无在库库龄件数';
+    }
+
+    return {
+      ...base,
+      image: base.image || (f ? f.image : ''),
+      local_name: base.local_name || (f ? f.local_name : ''),
+      local_sku: base.local_sku || (f ? f.local_sku : ''),
+      principal: base.principal || (f ? f.principal : ''),
+      fnsku: f ? f.fnsku : '',
+      sellable,
+      inbound,
+      reserved,
+      unsellable: f ? f.unsellable : 0,
+      hasFbaRecord: Boolean(f),
+      isExtraFba: Boolean(isExtraFba),
+      sourceLabel: isExtraFba ? (f && f.isStranded ? '同店无在售(Stranded)' : '同店停售/未纳入') : '当前测款范围',
+      b0_30,
+      b31_60,
+      b61_90,
+      b91_180,
+      b181_270,
+      b271_365,
+      b365_plus,
+      ageTotalQty,
+      age31PlusQty,
+      age61PlusQty,
+      age91PlusQty,
+      ratio61Plus: ageTotalQty > 0 ? age61PlusQty / ageTotalQty : null,
+      cost0_30,
+      cost31_60,
+      cost61_90,
+      cost91_180,
+      cost181_270,
+      cost271_365,
+      cost365_plus,
+      ageTotalCost,
+      age61PlusCost,
+      age91PlusCost,
+      totalStockCost,
+      oldestBucketKey,
+      oldestBucketLabel,
+      oldestBucketFloor,
+      estCurrentAgeDays,
+      estAgeIsFloor,
+      projectedSelloutAge,
+      selloutStalled,
+      willExceed90,
+      ageRisk,
+      ageRiskLabel: AGE_RISK_META[ageRisk].label,
+      ageAdvice,
+      historicalDos: f ? f.historicalDos : null,
+      sellThrough: f ? f.sellThrough : null,
+      excessQty: f ? f.excessQty : 0,
+      nextMonthStorageFee: f ? f.nextMonthStorageFee : null,
+      healthStatus: f ? f.healthStatus : '',
+      lowInvFee: f ? f.lowInvFee : '',
+      recommendedAction: f ? f.recommendedAction : '',
+      isStranded: Boolean(f && f.isStranded),
+    };
+  }
+
+  function buildInventoryAgeAnalysis(diagnosedRows, fbaAgeMap, options = {}) {
+    const includeExtraFba = Boolean(options.includeExtraFba);
+    const map = fbaAgeMap instanceof Map ? fbaAgeMap : new Map();
+    const seenKeys = new Set();
+    const inScopeRows = [];
+    const inferredSids = new Set();
+
+    for (const r of (diagnosedRows || [])) {
+      const key = `${r.sid}|${r.msku}`;
+      seenKeys.add(key);
+      if (r.sid) inferredSids.add(Number(r.sid));
+      inScopeRows.push(diagnoseInventoryAgeRow(r, map.get(key) || null, false));
+    }
+
+    const coveredSidSet = Array.isArray(options.coveredSids) && options.coveredSids.length
+      ? new Set(options.coveredSids.map(Number).filter(Boolean))
+      : inferredSids;
+
+    const extraFbaRows = [];
+    for (const [key, f] of map.entries()) {
+      if (seenKeys.has(key)) continue;
+      if (coveredSidSet.size > 0 && !coveredSidSet.has(Number(f.sid))) continue;
+      if (f.ageTotalQty <= 0 && f.sellable <= 0 && f.reserved <= 0) continue;
+      extraFbaRows.push(diagnoseInventoryAgeRow(null, f, true));
+    }
+
+    const activeRows = includeExtraFba ? [...inScopeRows, ...extraFbaRows] : inScopeRows;
+    const summary = summarizeInventoryAge(activeRows, extraFbaRows, inScopeRows.length);
+    return { rows: activeRows, inScopeRows, extraFbaRows, summary };
+  }
+
+  function summarizeInventoryAge(ageRows, extraFbaRows = [], inScopeCount = ageRows.length) {
+    const bucketStats = AGE_BUCKETS_META.map((m) => ({
+      ...m,
+      qty: 0,
+      skuCount: 0,
+      costVals: [],
+    }));
+    const riskCounts = Object.fromEntries(Object.keys(AGE_RISK_META).map((k) => [k, 0]));
+    const byStore = new Map();
+
+    let withAgeSkus = 0;
+    let totalAgeQty = 0;
+    let totalSellable = 0;
+    let qty0_30 = 0;
+    let qty31_60 = 0;
+    let qty61_90 = 0;
+    let qty91Plus = 0;
+    let sku31_60 = 0;
+    let sku61_90 = 0;
+    let sku91Plus = 0;
+    let willExceed90Skus = 0;
+    let willExceed90Qty = 0;
+    const allAgeCosts = [];
+    const allStockCosts = [];
+    const cost0_30Vals = [];
+    const cost31_60Vals = [];
+    const cost61_90Vals = [];
+    const cost91PlusVals = [];
+    const willExceed90CostVals = [];
+
+    for (const r of ageRows) {
+      riskCounts[r.ageRisk] = (riskCounts[r.ageRisk] || 0) + 1;
+      totalSellable += r.sellable;
+      if (r.ageTotalQty > 0) withAgeSkus++;
+      totalAgeQty += r.ageTotalQty;
+      qty0_30 += r.b0_30;
+      qty31_60 += r.b31_60;
+      qty61_90 += r.b61_90;
+      qty91Plus += r.age91PlusQty;
+      if (r.b31_60 > 0) sku31_60++;
+      if (r.b61_90 > 0) sku61_90++;
+      if (r.age91PlusQty > 0) sku91Plus++;
+      if (r.ageTotalCost !== null) allAgeCosts.push(r.ageTotalCost);
+      if (r.totalStockCost !== null) allStockCosts.push(r.totalStockCost);
+      if (r.cost0_30 !== null) cost0_30Vals.push(r.cost0_30);
+      if (r.cost31_60 !== null) cost31_60Vals.push(r.cost31_60);
+      if (r.cost61_90 !== null) cost61_90Vals.push(r.cost61_90);
+      if (r.age91PlusCost !== null) cost91PlusVals.push(r.age91PlusCost);
+      if (r.willExceed90 && r.ageTotalQty > 0) {
+        willExceed90Skus++;
+        willExceed90Qty += r.ageTotalQty;
+        if (r.ageTotalCost !== null) willExceed90CostVals.push(r.ageTotalCost);
+      }
+
+      for (const b of bucketStats) {
+        const q = r[b.key] || 0;
+        if (q > 0) {
+          b.qty += q;
+          b.skuCount++;
+        }
+        const c = r[b.costKey];
+        if (c !== null && c !== undefined) b.costVals.push(c);
+      }
+
+      const sk = `${r.sid}|${r.seller_name}`;
+      if (!byStore.has(sk)) {
+        byStore.set(sk, {
+          sid: r.sid,
+          storeName: r.seller_name,
+          country: r.country,
+          currency: r.currency || '',
+          totalSkus: 0,
+          withAgeSkus: 0,
+          extraFbaSkus: 0,
+          totalAgeQty: 0,
+          qty0_30: 0,
+          qty31_60: 0,
+          qty61_90: 0,
+          qty91Plus: 0,
+          willExceed90Skus: 0,
+          ageCostVals: [],
+          cost61PlusVals: [],
+          cost91PlusVals: [],
+          storageFeeVals: [],
+        });
+      }
+      const st = byStore.get(sk);
+      if (!st.currency && r.currency) st.currency = r.currency;
+      st.totalSkus++;
+      if (r.ageTotalQty > 0) st.withAgeSkus++;
+      if (r.isExtraFba) st.extraFbaSkus++;
+      st.totalAgeQty += r.ageTotalQty;
+      st.qty0_30 += r.b0_30;
+      st.qty31_60 += r.b31_60;
+      st.qty61_90 += r.b61_90;
+      st.qty91Plus += r.age91PlusQty;
+      if (r.willExceed90 && r.ageTotalQty > 0) st.willExceed90Skus++;
+      if (r.ageTotalCost !== null) st.ageCostVals.push(r.ageTotalCost);
+      if (r.age61PlusCost !== null) st.cost61PlusVals.push(r.age61PlusCost);
+      if (r.age91PlusCost !== null) st.cost91PlusVals.push(r.age91PlusCost);
+      if (r.nextMonthStorageFee !== null) st.storageFeeVals.push(r.nextMonthStorageFee);
+    }
+
+    const buckets = bucketStats.map((b) => ({
+      key: b.key,
+      label: b.label,
+      tone: b.tone,
+      qty: b.qty,
+      skuCount: b.skuCount,
+      ratio: totalAgeQty > 0 ? b.qty / totalAgeQty : null,
+      cost: sumNullableCosts(b.costVals),
+    }));
+
+    const stores = [...byStore.values()].map((st) => {
+      const qty61Plus = st.qty61_90 + st.qty91Plus;
+      return {
+        sid: st.sid,
+        storeName: st.storeName,
+        country: st.country,
+        currency: st.currency,
+        totalSkus: st.totalSkus,
+        withAgeSkus: st.withAgeSkus,
+        extraFbaSkus: st.extraFbaSkus,
+        totalAgeQty: st.totalAgeQty,
+        totalAgeCost: sumNullableCosts(st.ageCostVals),
+        cost61Plus: sumNullableCosts(st.cost61PlusVals),
+        cost91Plus: sumNullableCosts(st.cost91PlusVals),
+        qty0_30: st.qty0_30,
+        qty31_60: st.qty31_60,
+        qty61_90: st.qty61_90,
+        qty91Plus: st.qty91Plus,
+        qty61Plus,
+        ratio61Plus: st.totalAgeQty > 0 ? qty61Plus / st.totalAgeQty : null,
+        willExceed90Skus: st.willExceed90Skus,
+        nextMonthStorageFee: sumNullableCosts(st.storageFeeVals),
+      };
+    }).sort((a, b) => b.qty91Plus - a.qty91Plus || b.qty61_90 - a.qty61_90 || b.qty31_60 - a.qty31_60 || b.totalAgeQty - a.totalAgeQty);
+
+    const qty61Plus = qty61_90 + qty91Plus;
+    const totalAgeCost = sumNullableCosts(allAgeCosts);
+    const totalStockCost = sumNullableCosts(allStockCosts);
+    const cost61_90 = sumNullableCosts(cost61_90Vals);
+    const cost91Plus = sumNullableCosts(cost91PlusVals);
+
+    return {
+      activeCount: ageRows.length,
+      inScopeCount,
+      withAgeSkus,
+      missingAgeSkus: ageRows.length - withAgeSkus,
+      totalAgeQty,
+      totalSellable,
+      hasCostData: totalAgeCost !== null,
+      totalAgeCost,
+      totalStockCost,
+      qty0_30,
+      cost0_30: sumNullableCosts(cost0_30Vals),
+      qty31_60,
+      cost31_60: sumNullableCosts(cost31_60Vals),
+      sku31_60,
+      qty61_90,
+      cost61_90,
+      sku61_90,
+      qty91Plus,
+      cost91Plus,
+      sku91Plus,
+      qty61Plus,
+      cost61Plus: sumNullableCosts([cost61_90, cost91Plus]),
+      sku61Plus: ageRows.filter((r) => r.age61PlusQty > 0).length,
+      sku31Plus: ageRows.filter((r) => r.age31PlusQty > 0).length,
+      ratio61Plus: totalAgeQty > 0 ? qty61Plus / totalAgeQty : null,
+      willExceed90Skus,
+      willExceed90Qty,
+      willExceed90Cost: sumNullableCosts(willExceed90CostVals),
+      extraFbaCount: extraFbaRows.length,
+      extraFbaAged61PlusCount: extraFbaRows.filter((r) => r.age61PlusQty > 0).length,
+      riskCounts,
+      buckets,
+      stores,
+    };
+  }
+
   // ==================== Zero-Dependency Multi-Sheet XLSX + CSV ====================
 
   const CRC32_TABLE = (() => {
@@ -624,7 +1217,63 @@
     return out;
   }
 
-  function buildDiagnosisXlsx(summary, diagnosedRows, cfg = DEFAULT_CONFIG) {
+  function formatProjectedSelloutText(r) {
+    if (r.selloutStalled) return '无法售罄(0动销)';
+    if (r.projectedSelloutAge != null) return `${r.projectedSelloutAge} 天`;
+    return '—';
+  }
+
+  function buildInventoryAgeSheets(ageSummary, ageRows) {
+    const showCost = Boolean(ageSummary && ageSummary.hasCostData);
+    const s3Headers = [
+      '店铺名称', '站点', '纳入SKU数', '有库龄SKU数', '停售/未纳入SKU',
+      '库龄总件数', ...(showCost ? ['库龄总货值(¥)', '61天+货值(¥)', '91天+货值(¥)'] : []),
+      '0–30天', '31–60天', '61–90天', '91天+', '61天+占比', '预计超90天风险SKU', '下月预估仓储费',
+    ];
+    const s3Matrix = (ageSummary ? ageSummary.stores : []).map((st) => [
+      st.storeName, st.country, st.totalSkus, st.withAgeSkus, st.extraFbaSkus,
+      st.totalAgeQty, ...(showCost ? [st.totalAgeCost ?? '', st.cost61Plus ?? '', st.cost91Plus ?? ''] : []),
+      st.qty0_30, st.qty31_60, st.qty61_90, st.qty91Plus, fmtPct(st.ratio61Plus), st.willExceed90Skus,
+      st.nextMonthStorageFee != null ? `${st.currency}${st.nextMonthStorageFee.toFixed(2)}` : '',
+    ]);
+    const s3Widths = showCost
+      ? [22, 10, 11, 12, 14, 12, 14, 14, 14, 10, 10, 10, 10, 11, 16, 15]
+      : [22, 10, 11, 12, 14, 12, 10, 10, 10, 10, 11, 16, 15];
+
+    const s4Headers = [
+      '店铺名称', '站点', '负责人', 'MSKU', 'ASIN', 'FNSKU', '本地品名', '数据来源', '测款分型',
+      '库龄风险等级', '处置建议', '最老库龄段', '估算当前库龄(天)', '预计售罄库龄(天)',
+      '库龄总件数', '0–30天', '31–60天', '61–90天', '91–180天', '181–270天', '271–365天', '365天+', '61天+占比',
+      ...(showCost ? ['库龄总货值(¥)', '31–60天货值(¥)', '61–90天货值(¥)', '91天+货值(¥)', '总FBA货值(¥)'] : []),
+      '真实日均销量', '当前可售', '在途/接收', '预留', '历史供货天数', '售罄率', '预估冗余量', '下月预估仓储费', '库存健康状态', '亚马逊建议操作',
+    ];
+    const s4Matrix = (ageRows || []).map((r) => [
+      r.seller_name, r.country, r.principal, r.msku, r.asin, r.fnsku, r.local_name, r.sourceLabel, r.categoryLabel,
+      r.ageRiskLabel, r.ageAdvice, r.oldestBucketLabel,
+      r.estCurrentAgeDays != null ? (r.estAgeIsFloor ? `≥${r.estCurrentAgeDays}` : r.estCurrentAgeDays) : '',
+      r.selloutStalled ? '无法售罄(0动销)' : (r.projectedSelloutAge ?? ''),
+      r.ageTotalQty, r.b0_30, r.b31_60, r.b61_90, r.b91_180, r.b181_270, r.b271_365, r.b365_plus, fmtPct(r.ratio61Plus),
+      ...(showCost ? [r.ageTotalCost ?? '', r.cost31_60 ?? '', r.cost61_90 ?? '', r.age91PlusCost ?? '', r.totalStockCost ?? ''] : []),
+      r.dailyVelocity, r.sellable, r.inbound, r.reserved,
+      r.historicalDos ?? '', r.sellThrough ?? '', r.excessQty,
+      r.nextMonthStorageFee != null ? `${r.currency}${r.nextMonthStorageFee.toFixed(2)}` : '',
+      r.healthStatus, r.recommendedAction,
+    ]);
+    const s4Widths = showCost
+      ? [20, 9, 10, 22, 14, 14, 24, 16, 14, 18, 40, 12, 14, 16, 11, 9, 9, 9, 10, 10, 10, 9, 10, 13, 13, 13, 13, 13, 12, 10, 10, 9, 12, 9, 11, 14, 12, 18]
+      : [20, 9, 10, 22, 14, 14, 24, 16, 14, 18, 40, 12, 14, 16, 11, 9, 9, 9, 10, 10, 10, 9, 10, 12, 10, 10, 9, 12, 9, 11, 14, 12, 18];
+
+    return {
+      s3Headers,
+      s3Matrix,
+      s3Xml: buildSheetXml(s3Headers, s3Matrix, s3Widths),
+      s4Headers,
+      s4Matrix,
+      s4Xml: buildSheetXml(s4Headers, s4Matrix, s4Widths),
+    };
+  }
+
+  function buildDiagnosisXlsx(summary, diagnosedRows, cfg = DEFAULT_CONFIG, ageContext = null) {
     const warnD = cfg.warnDays || 7;
     const decD = cfg.decisionDays || 14;
     const stopD = cfg.stopDays || 21;
@@ -660,6 +1309,18 @@
     const sheet1Xml = buildSheetXml(s1Headers, s1Matrix, [22, 10, 10, 11, 12, 11, 12, 12, 14, 12, 14, 15, 12, 15, 16, 16, 16, 11, 11, 12, 12, 11]);
     const sheet2Xml = buildSheetXml(s2Headers, s2Matrix, [20, 9, 10, 22, 14, 24, 14, 38, 12, 12, 12, 10, 13, 12, 10, 10, 13, 10, 10, 12, 10, 8, 9, 32]);
 
+    const sheets = [
+      { name: '店铺测款汇总', xml: sheet1Xml },
+      { name: '单品测款诊断明细', xml: sheet2Xml },
+    ];
+    if (ageContext && ageContext.ageSummary) {
+      const ageSheets = buildInventoryAgeSheets(ageContext.ageSummary, ageContext.ageRows || []);
+      sheets.push(
+        { name: '店铺库龄汇总', xml: ageSheets.s3Xml },
+        { name: '单品库龄诊断明细', xml: ageSheets.s4Xml },
+      );
+    }
+
     const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
       + `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`
       + `<fonts count="2"><font><sz val="10"/><name val="Arial"/></font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Arial"/></font></fonts>`
@@ -675,8 +1336,7 @@
       + `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>`
       + `<Default Extension="xml" ContentType="application/xml"/>`
       + `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>`
-      + `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
-      + `<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+      + sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')
       + `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>`
       + `</Types>`;
 
@@ -687,14 +1347,14 @@
 
     const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
       + `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`
-      + `<sheets><sheet name="店铺测款汇总" sheetId="1" r:id="rId1"/><sheet name="单品测款诊断明细" sheetId="2" r:id="rId2"/></sheets>`
+      + `<sheets>${sheets.map((s, i) => `<sheet name="${xmlEscape(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets>`
       + `</workbook>`;
 
+    const stylesRelId = `rId${sheets.length + 1}`;
     const wbRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
       + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
-      + `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>`
-      + `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>`
-      + `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`
+      + sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')
+      + `<Relationship Id="${stylesRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`
       + `</Relationships>`;
 
     return buildZipStore([
@@ -703,8 +1363,7 @@
       { name: 'xl/workbook.xml', data: workbookXml },
       { name: 'xl/_rels/workbook.xml.rels', data: wbRels },
       { name: 'xl/styles.xml', data: stylesXml },
-      { name: 'xl/worksheets/sheet1.xml', data: sheet1Xml },
-      { name: 'xl/worksheets/sheet2.xml', data: sheet2Xml },
+      ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: s.xml })),
     ]);
   }
 
@@ -734,10 +1393,23 @@
     return '\uFEFF' + lines.join('\r\n');
   }
 
+  function buildInventoryAgeCsv(ageRows, hasCostData = false) {
+    const { s4Headers, s4Matrix } = buildInventoryAgeSheets({ hasCostData, stores: [] }, ageRows);
+    const lines = [s4Headers.join(',')];
+    for (const row of s4Matrix) {
+      lines.push(row.map(csvEscape).join(','));
+    }
+    return '\uFEFF' + lines.join('\r\n');
+  }
+
   const Core = {
     SCRIPT_VERSION,
     DEFAULT_CONFIG,
     CATEGORY_META,
+    AGE_BUCKETS_META,
+    AGE_RISK_META,
+    AGE_CLEARANCE_LINE,
+    AGE_FINANCIAL_LINE,
     PENDING, firstOrderText, listingScope,
     parseYMD,
     todayYMD,
@@ -749,8 +1421,18 @@
     diagnoseRow,
     summarizeDiagnosis,
     fmtPct,
+    parseOptionalNumber,
+    fmtRmb,
+    fmtRmbExact,
+    normalizeFbaAgeRow,
+    indexFbaAgeRows,
+    diagnoseInventoryAgeRow,
+    buildInventoryAgeAnalysis,
+    summarizeInventoryAge,
+    formatProjectedSelloutText,
     buildDiagnosisXlsx,
     buildDiagnosisCsv,
+    buildInventoryAgeCsv,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -774,6 +1456,7 @@
     modalOpen: false,
     loading: false,
     cancelRequested: false,
+    diagnosisSeq: 0,
     progressText: '',
     errorMsg: '',
     scope: 'filtered_all', // filtered_all | store_all | all_onsale_stores
@@ -786,7 +1469,7 @@
     rawRows: [],
     diagnosedRows: [],
     summary: null,
-    activeTab: 'overview', // overview | details
+    activeTab: 'overview', // overview | details | inventory_age
     categoryFilter: 'all',
     storeFilter: 'all',
     searchKeyword: '',
@@ -794,6 +1477,20 @@
     page: 1,
     pageSize: 50,
     lastFetchDesc: '',
+    fbaAgeLoaded: false,
+    fbaAgeLoading: false,
+    fbaAgeError: '',
+    fbaAgeProgressText: '',
+    fbaAgeFetchMeta: '',
+    fbaAgeMap: new Map(),
+    includeExtraFba: false,
+    ageRows: [],
+    ageSummary: null,
+    ageRiskFilter: 'all',
+    ageStoreFilter: 'all',
+    ageSearchKeyword: '',
+    ageSortBy: 'risk_priority',
+    agePage: 1,
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -878,6 +1575,19 @@
     throw lastErr;
   }
 
+  async function postWithRetry(appVm, path, payload, retries = 1) {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await appVm.$post(path, payload);
+      } catch (err) {
+        lastErr = err;
+        if (attempt < retries) await sleep(300);
+      }
+    }
+    throw lastErr;
+  }
+
   function extractErrorMsg(err) {
     if (!err) return '未知错误';
     if (typeof err === 'string') return err;
@@ -924,6 +1634,126 @@
     return { rows: collected, total: total ?? collected.length, pagesFetched: pageNo };
   }
 
+  function computeCoveredSids() {
+    if (state.scope === 'store_all' && state.selectedStoreSid) {
+      return [Number(state.selectedStoreSid)].filter(Boolean);
+    }
+    if (state.scope === 'all_onsale_stores') {
+      return state.sellerList.map((s) => Number(s.sid)).filter(Boolean);
+    }
+    const set = new Set();
+    for (const r of state.diagnosedRows) { if (r.sid) set.add(Number(r.sid)); }
+    if (!set.size) {
+      for (const r of state.rawRows) { if (r.sid) set.add(Number(r.sid)); }
+    }
+    return [...set];
+  }
+
+  async function fetchFbaAgeMap(coveredSids, seq, onProgress) {
+    const appVm = getAppVm();
+    if (!appVm || typeof appVm.$post !== 'function') {
+      throw new Error('未检测到领星接口方法 $post，请刷新页面后重试');
+    }
+    const collected = [];
+    let offset = 0;
+    let total = null;
+    let pageNo = 0;
+    const maxPages = 50;
+    const useSidFilter = state.scope !== 'all_onsale_stores' && coveredSids.length > 0 && coveredSids.length <= 20;
+
+    while (pageNo < maxPages) {
+      if (state.cancelRequested || seq !== state.diagnosisSeq) throw new Error('已取消库龄加载');
+      pageNo += 1;
+      const payload = {
+        offset,
+        length: FBA_AGE_PAGE_SIZE,
+        is_hide_zero_stock: 1,
+      };
+      if (useSidFilter) payload.sid = coveredSids.join(',');
+      if (onProgress) {
+        const estPages = total != null ? Math.max(1, Math.ceil(total / FBA_AGE_PAGE_SIZE)) : '?';
+        onProgress(pageNo, estPages, collected.length, total);
+      }
+      const res = await postWithRetry(appVm, '/api/storage/fbaLists', payload, 1);
+      if (!res || Number(res.code) !== 1) {
+        throw new Error(`拉取 FBA 库龄明细失败：${extractErrorMsg(res)}`);
+      }
+      const data = res.data || res;
+      const pageList = Array.isArray(data.list) ? data.list : [];
+      if (total == null) total = Number(data.total ?? pageList.length);
+      for (const raw of pageList) collected.push(raw);
+      if (!pageList.length) break;
+      offset += pageList.length;
+      if (offset >= total) break;
+      await sleep(50);
+    }
+    if (state.cancelRequested || seq !== state.diagnosisSeq) throw new Error('已取消库龄加载');
+    if (total != null && collected.length < total) {
+      throw new Error('未能读取全部 FBA 库龄数据，请缩小范围后重试');
+    }
+    return {
+      map: indexFbaAgeRows(collected, state.sellerMap),
+      total: total ?? collected.length,
+      fetched: collected.length,
+      pagesFetched: pageNo,
+    };
+  }
+
+  function recomputeInventoryAge() {
+    if (!state.fbaAgeLoaded) return;
+    const coveredSids = computeCoveredSids();
+    const res = buildInventoryAgeAnalysis(state.diagnosedRows, state.fbaAgeMap, {
+      includeExtraFba: state.includeExtraFba,
+      coveredSids,
+    });
+    state.ageRows = res.rows;
+    state.ageSummary = res.summary;
+    state.agePage = 1;
+  }
+
+  async function loadInventoryAge(force = false) {
+    if (state.loading || state.fbaAgeLoading || !state.summary) return;
+    if (!force && state.fbaAgeLoaded) return;
+    const seq = state.diagnosisSeq;
+    state.fbaAgeLoading = true;
+    state.fbaAgeError = '';
+    state.fbaAgeProgressText = '正在拉取领星 FBA 库存库龄明细…';
+    renderModal();
+
+    try {
+      await ensureSellerList();
+      const coveredSids = computeCoveredSids();
+      const result = await fetchFbaAgeMap(coveredSids, seq, (pNo, est, got, tot) => {
+        if (seq !== state.diagnosisSeq) return;
+        state.fbaAgeProgressText = `正在拉取 FBA 库龄明细：第 ${pNo}/${est} 页（已获取 ${got}${tot != null ? '/' + tot : ''} 条）…`;
+        renderModal();
+      });
+      if (seq !== state.diagnosisSeq) return;
+      state.fbaAgeMap = result.map;
+      state.fbaAgeLoaded = true;
+      state.fbaAgeFetchMeta = `已同步 FBA 非零库存 ${result.fetched} 条（${result.pagesFetched} 页）`;
+      state.fbaAgeProgressText = '';
+      state.ageRiskFilter = 'all';
+      state.ageStoreFilter = 'all';
+      state.ageSearchKeyword = '';
+      recomputeInventoryAge();
+    } catch (err) {
+      if (seq !== state.diagnosisSeq) return;
+      const msg = extractErrorMsg(err);
+      if (msg !== '已取消库龄加载') {
+        state.fbaAgeError = /权限|auth|403/i.test(msg)
+          ? `${msg}（需开通领星「仓库 → FBA库存明细 → 查看」权限）`
+          : msg;
+      }
+      state.fbaAgeProgressText = '';
+    } finally {
+      if (seq === state.diagnosisSeq) {
+        state.fbaAgeLoading = false;
+        renderModal();
+      }
+    }
+  }
+
   function recomputeLocal() {
     const today = todayYMD();
     const filtered = state.rawRows.filter((r) => {
@@ -939,14 +1769,28 @@
     state.progressText = `诊断完成：${state.lastFetchDesc} ｜ ${counts.join('，')}`;
     state.summary = summarizeDiagnosis(state.diagnosedRows, state.config);
     state.page = 1;
+    if (state.fbaAgeLoaded) recomputeInventoryAge();
   }
 
   function resetResults() {
+    state.diagnosisSeq += 1;
     state.rawRows = [];
     state.diagnosedRows = [];
     state.summary = null;
     state.lastFetchDesc = '';
     state.searchKeyword = '';
+    state.fbaAgeLoaded = false;
+    state.fbaAgeLoading = false;
+    state.fbaAgeError = '';
+    state.fbaAgeProgressText = '';
+    state.fbaAgeFetchMeta = '';
+    state.fbaAgeMap = new Map();
+    state.ageRows = [];
+    state.ageSummary = null;
+    state.ageRiskFilter = 'all';
+    state.ageStoreFilter = 'all';
+    state.ageSearchKeyword = '';
+    state.agePage = 1;
   }
 
   async function runDiagnosis() {
@@ -1020,6 +1864,9 @@
     } finally {
       state.loading = false;
       renderModal();
+      if (state.activeTab === 'inventory_age' && state.summary && !state.errorMsg && !state.cancelRequested) {
+        loadInventoryAge();
+      }
     }
   }
 
@@ -1077,6 +1924,54 @@
     return rows;
   }
 
+  function getFilteredAgeRows(riskFilter = state.ageRiskFilter) {
+    const kw = state.ageSearchKeyword.trim().toLowerCase();
+    const rows = state.ageRows.filter((r) => {
+      if (state.ageStoreFilter !== 'all' && String(r.sid) !== String(state.ageStoreFilter)) return false;
+      if (riskFilter === 'age_61_plus') {
+        if (r.age61PlusQty <= 0) return false;
+      } else if (riskFilter === 'age_31_plus') {
+        if (r.age31PlusQty <= 0) return false;
+      } else if (riskFilter === 'will_exceed_90') {
+        if (!(r.willExceed90 && r.ageTotalQty > 0)) return false;
+      } else if (riskFilter === 'extra_fba') {
+        if (!r.isExtraFba) return false;
+      } else if (riskFilter.startsWith('bucket:')) {
+        const bKey = riskFilter.slice(7);
+        if ((r[bKey] || 0) <= 0) return false;
+      } else if (riskFilter !== 'all') {
+        if (r.ageRisk !== riskFilter) return false;
+      }
+      if (kw) {
+        const hay = `${r.msku} ${r.asin} ${r.fnsku} ${r.local_name} ${r.local_sku} ${r.seller_name} ${r.principal}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+
+    rows.sort((a, b) => {
+      if (state.ageSortBy === 'age91_desc') return b.age91PlusQty - a.age91PlusQty || b.age61PlusQty - a.age61PlusQty || b.ageTotalQty - a.ageTotalQty;
+      if (state.ageSortBy === 'age61_desc') return b.age61PlusQty - a.age61PlusQty || b.age91PlusQty - a.age91PlusQty || b.b31_60 - a.b31_60;
+      if (state.ageSortBy === 'age31_desc') return b.b31_60 - a.b31_60 || b.age61PlusQty - a.age61PlusQty || b.ageTotalQty - a.ageTotalQty;
+      if (state.ageSortBy === 'proj_age_desc') {
+        const pa = a.selloutStalled ? 999999 : (a.projectedSelloutAge ?? -1);
+        const pb = b.selloutStalled ? 999999 : (b.projectedSelloutAge ?? -1);
+        return pb - pa || b.ageTotalQty - a.ageTotalQty;
+      }
+      if (state.ageSortBy === 'cost_desc') return (b.ageTotalCost ?? -1) - (a.ageTotalCost ?? -1) || b.ageTotalQty - a.ageTotalQty;
+      if (state.ageSortBy === 'qty_desc') return b.ageTotalQty - a.ageTotalQty || b.sellable - a.sellable;
+      if (state.ageSortBy === 'vel_asc') {
+        const ha = a.ageTotalQty > 0 ? 0 : 1;
+        const hb = b.ageTotalQty > 0 ? 0 : 1;
+        return ha - hb || a.dailyVelocity - b.dailyVelocity || b.ageTotalQty - a.ageTotalQty;
+      }
+      const oa = AGE_RISK_META[a.ageRisk]?.order ?? 99;
+      const ob = AGE_RISK_META[b.ageRisk]?.order ?? 99;
+      return oa - ob || b.age91PlusQty - a.age91PlusQty || b.age61PlusQty - a.age61PlusQty || b.b31_60 - a.b31_60 || (b.ageTotalCost ?? -1) - (a.ageTotalCost ?? -1) || b.ageTotalQty - a.ageTotalQty;
+    });
+    return rows;
+  }
+
   function triggerDownload(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1090,13 +1985,26 @@
   function exportXlsx() {
     if (!state.summary) return;
     const rows = state.activeTab === 'details' ? getFilteredDetailRows() : state.diagnosedRows;
-    const bytes = buildDiagnosisXlsx(state.summary, rows, state.config);
+    const ageContext = state.fbaAgeLoaded && state.ageSummary
+      ? {
+        ageSummary: state.ageSummary,
+        ageRows: state.activeTab === 'inventory_age' ? getFilteredAgeRows() : state.ageRows,
+      }
+      : null;
+    const bytes = buildDiagnosisXlsx(state.summary, rows, state.config, ageContext);
     const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     triggerDownload(blob, `领星Listing测款诊断_${todayYMD().replace(/-/g, '')}.xlsx`);
   }
 
   function exportCsv() {
     if (!state.summary) return;
+    if (state.activeTab === 'inventory_age' && state.fbaAgeLoaded && state.ageSummary) {
+      const rows = getFilteredAgeRows();
+      const csv = buildInventoryAgeCsv(rows, state.ageSummary.hasCostData);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      triggerDownload(blob, `领星Listing库龄预警明细_${todayYMD().replace(/-/g, '')}.csv`);
+      return;
+    }
     const rows = state.activeTab === 'details' ? getFilteredDetailRows() : state.diagnosedRows;
     const csv = buildDiagnosisCsv(rows);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
@@ -1205,6 +2113,22 @@
       }
       .lxtd-kpi-alert { background: #fffbf2; border-color: #f0daba; }
       .lxtd-kpi-alert .lxtd-kpi-val { color: var(--lxtd-orange); }
+      .lxtd-kpi-danger { background: #fff5f4; border-color: #efc8c6; }
+      .lxtd-kpi-danger .lxtd-kpi-val { color: var(--lxtd-red); }
+      .lxtd-age-toolbar {
+        background: #fff; border: 1px solid var(--lxtd-line); border-radius: 9px;
+        padding: 8px 12px; margin-bottom: 12px; display: flex; flex-wrap: wrap;
+        gap: 10px; align-items: center; justify-content: space-between; font-size: 12px;
+      }
+      .lxtd-age-segs { display: flex; gap: 4px; flex-wrap: nowrap; font-variant-numeric: tabular-nums; font-size: 11px; }
+      .lxtd-age-seg {
+        padding: 2px 5px; border-radius: 4px; background: #f4f2fa; color: var(--lxtd-muted);
+        white-space: nowrap; text-align: center; min-width: 34px;
+      }
+      .lxtd-age-seg.has-val { color: var(--lxtd-ink); font-weight: 600; }
+      .lxtd-age-seg.seg-watch.has-val { background: #fff6df; color: var(--lxtd-amber); }
+      .lxtd-age-seg.seg-danger.has-val { background: #fff0e6; color: var(--lxtd-orange); }
+      .lxtd-age-seg.seg-over90.has-val { background: #fcefeb; color: var(--lxtd-red); }
       .lxtd-kpi-label, .lxtd-meta { font-size: 11px; color: var(--lxtd-muted); }
       .lxtd-kpi-val { font-size: 20px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
       .lxtd-kpi-sub { font-size: 11px; color: var(--lxtd-copy); margin-top: 2px; }
@@ -1268,6 +2192,12 @@
       .lxtd-panel [data-tone="no_stock_idle"] { --lxtd-mark: #817b96; }
       .lxtd-panel [data-tone="missing_first_order"],
       .lxtd-panel [data-tone="missing_onsale"] { --lxtd-mark: #8863ba; --lxtd-text: #694499; --lxtd-tint: #f3edfb; }
+      .lxtd-panel [data-tone="age_over90"] { --lxtd-mark: #be514d; --lxtd-text: var(--lxtd-red); --lxtd-tint: #fcefeb; }
+      .lxtd-panel [data-tone="age_danger"] { --lxtd-mark: #c46c38; --lxtd-text: var(--lxtd-orange); --lxtd-tint: #fff0e6; }
+      .lxtd-panel [data-tone="age_warn_stalled"] { --lxtd-mark: #ad751c; --lxtd-text: var(--lxtd-amber); --lxtd-tint: #fff3dd; }
+      .lxtd-panel [data-tone="age_watch"] { --lxtd-mark: #c18b30; --lxtd-text: var(--lxtd-amber); --lxtd-tint: #fff6df; }
+      .lxtd-panel [data-tone="age_fresh"] { --lxtd-mark: #278367; --lxtd-text: var(--lxtd-green); --lxtd-tint: #eaf6f0; }
+      .lxtd-panel [data-tone="extra_fba"] { --lxtd-mark: #6b5fa8; --lxtd-text: #5040b7; --lxtd-tint: #f0edfc; }
       .lxtd-badge {
         display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 5px;
         font-size: 11px; font-weight: 600; white-space: nowrap; line-height: 1.6;
@@ -1518,6 +2448,300 @@
     `;
   }
 
+  function renderInventoryAgeTab() {
+    if (state.fbaAgeLoading) {
+      return `
+        <div class="lxtd-banner-load">
+          <span>${escHtml(state.fbaAgeProgressText || '正在拉取领星 FBA 库存库龄明细…')}</span>
+          <button type="button" class="lxtd-btn" data-act="cancel">取消</button>
+        </div>
+      `;
+    }
+    if (state.fbaAgeError) {
+      return `
+        <div class="lxtd-banner-err" style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+          <span>${escHtml(state.fbaAgeError)}</span>
+          <button type="button" class="lxtd-btn" data-act="reload-age">重试加载库龄</button>
+        </div>
+      `;
+    }
+    if (!state.fbaAgeLoaded || !state.ageSummary) {
+      return `
+        <div style="text-align:center;color:var(--lxtd-muted);padding:54px 20px;">
+          <div style="margin-bottom:10px;">将按当前范围读取领星「FBA库存明细」中的库龄分段、货值与供货指标（纯只读）。</div>
+          <button type="button" class="lxtd-btn lxtd-btn-primary" data-act="reload-age">加载库存库龄分析</button>
+        </div>
+      `;
+    }
+
+    const aSum = state.ageSummary;
+    const showCost = aSum.hasCostData;
+    const extraHint = aSum.extraFbaCount > 0
+      ? `（+${aSum.extraFbaCount} 条${aSum.extraFbaAged61PlusCount > 0 ? `，其中 <b style="color:var(--lxtd-red);">${aSum.extraFbaAged61PlusCount} 条 ≥61天</b>` : ''}）`
+      : '（当前同店无额外滞销库存）';
+
+    const ageKpiHtml = `
+      <div class="lxtd-kpis">
+        <div class="lxtd-kpi">
+          <div class="lxtd-kpi-label">有库龄库存（${aSum.withAgeSkus} / ${aSum.activeCount} SKU）</div>
+          <div class="lxtd-kpi-val">${aSum.totalAgeQty.toLocaleString('zh-CN')} <span style="font-size:12px;font-weight:500;">件</span></div>
+          <div class="lxtd-kpi-sub">库龄货值：<b>${showCost ? fmtRmb(aSum.totalAgeCost) : '—'}</b></div>
+        </div>
+        <div class="lxtd-kpi">
+          <div class="lxtd-kpi-label">0–30 天（安全期）</div>
+          <div class="lxtd-kpi-val" style="color:var(--lxtd-green);">${aSum.qty0_30.toLocaleString('zh-CN')}</div>
+          <div class="lxtd-kpi-sub">占比 ${aSum.totalAgeQty > 0 ? fmtPct(aSum.qty0_30 / aSum.totalAgeQty) : '—'} ｜ ${showCost ? fmtRmb(aSum.cost0_30) : '—'}</div>
+        </div>
+        <div class="lxtd-kpi${aSum.qty31_60 > 0 ? ' lxtd-kpi-alert' : ''}">
+          <div class="lxtd-kpi-label">31–60 天（关注/预清货）</div>
+          <div class="lxtd-kpi-val">${aSum.qty31_60.toLocaleString('zh-CN')}</div>
+          <div class="lxtd-kpi-sub">${aSum.sku31_60} SKU ｜ ${showCost ? fmtRmb(aSum.cost31_60) : '—'}</div>
+        </div>
+        <div class="lxtd-kpi${aSum.qty61_90 > 0 ? ' lxtd-kpi-alert' : ''}">
+          <div class="lxtd-kpi-label">61–90 天（清货警戒线）</div>
+          <div class="lxtd-kpi-val">${aSum.qty61_90.toLocaleString('zh-CN')}</div>
+          <div class="lxtd-kpi-sub">${aSum.sku61_90} SKU ｜ ${showCost ? fmtRmb(aSum.cost61_90) : '—'}</div>
+        </div>
+        <div class="lxtd-kpi${aSum.qty91Plus > 0 ? ' lxtd-kpi-danger' : ''}">
+          <div class="lxtd-kpi-label">91 天+（财务扣毛利红线）</div>
+          <div class="lxtd-kpi-val">${aSum.qty91Plus.toLocaleString('zh-CN')}</div>
+          <div class="lxtd-kpi-sub">${aSum.sku91Plus} SKU ｜ ${showCost ? fmtRmb(aSum.cost91Plus) : '—'}</div>
+        </div>
+        <div class="lxtd-kpi${aSum.willExceed90Skus > 0 ? ' lxtd-kpi-alert' : ''}">
+          <div class="lxtd-kpi-label" title="已超90天，或按估算当前库龄+在库件数÷真实日均销量预计超过90天才能售罄">预计超90天售罄风险</div>
+          <div class="lxtd-kpi-val">${aSum.willExceed90Skus.toLocaleString('zh-CN')} <span style="font-size:12px;font-weight:500;">SKU</span></div>
+          <div class="lxtd-kpi-sub">涉及 ${aSum.willExceed90Qty.toLocaleString('zh-CN')} 件 ｜ ${showCost ? fmtRmb(aSum.willExceed90Cost) : '—'}</div>
+        </div>
+      </div>
+    `;
+
+    const maxBucketQty = Math.max(1, ...aSum.buckets.map((b) => b.qty));
+    const bucketBarsHtml = aSum.buckets.map((b) => {
+      const w = b.qty > 0 ? Math.max(2, Math.round((b.qty / maxBucketQty) * 100)) : 0;
+      const costPart = showCost && b.cost !== null ? ` · ${fmtRmb(b.cost)}` : '';
+      return `<div class="lxtd-bar-row" data-tone="${b.tone}" data-act="set-age-risk" data-val="bucket:${b.key}" title="点击筛选含 ${escHtml(b.label)} 库存的 ${b.skuCount} 个 SKU">
+        <div class="lxtd-bar-label">${escHtml(b.label)}</div>
+        <div class="lxtd-bar-track"><div class="lxtd-bar-fill" style="width:${w}%;"></div></div>
+        <div class="lxtd-bar-num" style="width:160px;"><b>${b.qty.toLocaleString('zh-CN')}</b> (${fmtPct(b.ratio)}${costPart})</div>
+      </div>`;
+    }).join('');
+
+    const riskOrder = ['over_90', 'danger_61_90', 'warn_31_60_stalled', 'warn_31_60_slow', 'watch_31_60_ok', 'fresh_0_30', 'no_age_data'];
+    const totalSkuBase = Math.max(1, aSum.activeCount);
+    const riskBarsHtml = riskOrder.map((k) => {
+      const m = AGE_RISK_META[k];
+      const cnt = aSum.riskCounts[k] || 0;
+      const w = cnt > 0 ? Math.max(2, Math.round((cnt / totalSkuBase) * 100)) : 0;
+      return `<div class="lxtd-bar-row" data-tone="${m.tone}" data-act="set-age-risk" data-val="${k}">
+        <div class="lxtd-bar-label" style="width:130px;">${escHtml(m.label)}</div>
+        <div class="lxtd-bar-track"><div class="lxtd-bar-fill" style="width:${w}%;"></div></div>
+        <div class="lxtd-bar-num"><b>${cnt}</b> (${((cnt / totalSkuBase) * 100).toFixed(1)}%)</div>
+      </div>`;
+    }).join('');
+
+    const storeRowsHtml = aSum.stores.map((st) => `
+      <tr class="clickable" data-act="jump-age-store" data-sid="${st.sid}" title="点击筛选该店铺单品库龄明细">
+        <td><b>${escHtml(st.storeName)}</b>${st.extraFbaSkus > 0 ? `<span class="lxtd-meta"> (+${st.extraFbaSkus}停售)</span>` : ''}</td>
+        <td>${escHtml(st.country)}</td>
+        <td class="lxtd-num">${st.withAgeSkus} <span class="lxtd-meta">/ ${st.totalSkus}</span></td>
+        <td class="lxtd-num"><b>${st.totalAgeQty.toLocaleString('zh-CN')}</b></td>
+        ${showCost ? `<td class="lxtd-num">${fmtRmb(st.totalAgeCost)}</td>` : ''}
+        <td class="lxtd-num">${st.qty0_30.toLocaleString('zh-CN')}</td>
+        <td class="lxtd-num" style="color:${st.qty31_60 > 0 ? 'var(--lxtd-amber)' : 'var(--lxtd-muted)'};font-weight:${st.qty31_60 > 0 ? '600' : '400'};">${st.qty31_60.toLocaleString('zh-CN')}</td>
+        <td class="lxtd-num" style="color:${st.qty61_90 > 0 ? 'var(--lxtd-orange)' : 'var(--lxtd-muted)'};font-weight:${st.qty61_90 > 0 ? '700' : '400'};">${st.qty61_90.toLocaleString('zh-CN')}</td>
+        <td class="lxtd-num" style="color:${st.qty91Plus > 0 ? 'var(--lxtd-red)' : 'var(--lxtd-muted)'};font-weight:${st.qty91Plus > 0 ? '700' : '400'};">${st.qty91Plus.toLocaleString('zh-CN')}</td>
+        <td class="lxtd-num" style="color:${(st.ratio61Plus || 0) > 0 ? 'var(--lxtd-orange)' : 'var(--lxtd-muted)'};">${fmtPct(st.ratio61Plus)}</td>
+        <td class="lxtd-num" style="color:${st.willExceed90Skus > 0 ? 'var(--lxtd-orange)' : 'var(--lxtd-muted)'};font-weight:${st.willExceed90Skus > 0 ? '600' : '400'};">${st.willExceed90Skus}</td>
+        <td class="lxtd-num">${st.nextMonthStorageFee != null ? `${escHtml(st.currency)}${st.nextMonthStorageFee.toFixed(2)}` : '—'}</td>
+      </tr>
+    `).join('');
+
+    const filtered = getFilteredAgeRows();
+    const totalPages = Math.max(1, Math.ceil(filtered.length / state.pageSize));
+    if (state.agePage > totalPages) state.agePage = totalPages;
+    const slice = filtered.slice((state.agePage - 1) * state.pageSize, state.agePage * state.pageSize);
+
+    const agePills = [
+      { id: 'all', label: `全部 (${aSum.activeCount})` },
+      { id: 'over_90', tone: 'age_over90', label: `已超90天 (${aSum.riskCounts.over_90 || 0})` },
+      { id: 'danger_61_90', tone: 'age_danger', label: `61–90天 (${aSum.riskCounts.danger_61_90 || 0})` },
+      { id: 'age_61_plus', tone: 'age_danger', label: `≥61天合计 (${aSum.sku61Plus})` },
+      { id: 'warn_31_60_stalled', tone: 'age_warn_stalled', label: `31–60天零单/滞销 (${aSum.riskCounts.warn_31_60_stalled || 0})` },
+      { id: 'warn_31_60_slow', tone: 'age_watch', label: `31–60天预计超90天 (${aSum.riskCounts.warn_31_60_slow || 0})` },
+      { id: 'will_exceed_90', tone: 'age_danger', label: `预计超90天风险 (${aSum.willExceed90Skus})` },
+      { id: 'watch_31_60_ok', tone: 'steady_order', label: `31–60天正常动销 (${aSum.riskCounts.watch_31_60_ok || 0})` },
+      { id: 'fresh_0_30', tone: 'age_fresh', label: `0–30天安全期 (${aSum.riskCounts.fresh_0_30 || 0})` },
+      { id: 'no_age_data', tone: 'no_stock_idle', label: `暂无库龄 (${aSum.riskCounts.no_age_data || 0})` },
+    ];
+    if (state.includeExtraFba) {
+      agePills.push({ id: 'extra_fba', tone: 'extra_fba', label: `停售/未纳入测款 (${aSum.extraFbaCount})` });
+    }
+    if (state.ageRiskFilter.startsWith('bucket:')) {
+      const bKey = state.ageRiskFilter.slice(7);
+      const bm = aSum.buckets.find((b) => b.key === bKey);
+      if (bm) {
+        agePills.splice(1, 0, { id: state.ageRiskFilter, tone: bm.tone, label: `含 ${bm.label} (${bm.skuCount})` });
+      }
+    }
+
+    const agePillHtml = agePills.map((p) => {
+      const active = state.ageRiskFilter === p.id;
+      const tone = p.tone ? `data-tone="${p.tone}"` : '';
+      return `<button type="button" class="lxtd-pill${active ? ' active' : ''}" aria-pressed="${active}" data-act="set-age-risk" data-val="${p.id}" ${tone}>${escHtml(p.label)}</button>`;
+    }).join('');
+
+    const ageStoreOptions = `<option value="all">全部店铺 (${aSum.stores.length})</option>`
+      + aSum.stores.map((s) => `<option value="${s.sid}" ${String(state.ageStoreFilter) === String(s.sid) ? 'selected' : ''}>${escHtml(s.storeName)} (${s.totalSkus})</option>`).join('');
+
+    const detailRowsHtml = slice.map((r) => {
+      const riskMeta = AGE_RISK_META[r.ageRisk] || AGE_RISK_META.no_age_data;
+      const asinLink = r.asin_url
+        ? `<a href="${escHtml(r.asin_url)}" target="_blank" rel="noopener">${escHtml(r.asin)}</a>`
+        : escHtml(r.asin);
+      const sourceBadge = r.isExtraFba
+        ? `<span class="lxtd-badge" data-tone="extra_fba" style="margin-left:4px;">${escHtml(r.categoryLabel)}</span>`
+        : `<span class="lxtd-badge" data-tone="${escHtml(PENDING[r.pendingReason]?.tone || r.category)}" style="margin-left:4px;">${escHtml(r.categoryLabel)}</span>`;
+      const bucketTip = `0-30天:${r.b0_30} | 31-60天:${r.b31_60} | 61-90天:${r.b61_90} | 91-180天:${r.b91_180} | 181-270天:${r.b181_270} | 271-365天:${r.b271_365} | 365+:${r.b365_plus}`;
+      const estAgeTxt = r.estCurrentAgeDays != null ? `${r.estAgeIsFloor ? '≥' : ''}${r.estCurrentAgeDays} 天` : '—';
+      const projTxt = formatProjectedSelloutText(r);
+      const projColor = r.willExceed90 ? 'var(--lxtd-red)' : 'var(--lxtd-ink)';
+      const dosTxt = r.historicalDos != null ? `${Math.round(r.historicalDos)}天` : '—';
+      const stTxt = r.sellThrough != null ? r.sellThrough.toFixed(2) : '—';
+
+      return `<tr>
+        <td>
+          <div class="lxtd-prod">
+            ${r.image ? `<img src="${escHtml(r.image)}" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display='none'" alt=""/>` : ''}
+            <div style="min-width:0;">
+              <div><b>${escHtml(r.msku)}</b>${sourceBadge}</div>
+              <div style="font-size:11px;color:var(--lxtd-copy);">${asinLink}${r.principal ? ` · ${escHtml(r.principal)}` : ''}</div>
+              <div class="lxtd-prod-name" title="${escHtml(r.local_name)}">${escHtml(r.local_name)}</div>
+            </div>
+          </div>
+        </td>
+        <td style="white-space:nowrap;"><div>${escHtml(r.seller_name)}</div><div class="lxtd-meta">${escHtml(r.country)}</div></td>
+        <td>
+          <span class="lxtd-badge" data-tone="${escHtml(riskMeta.tone)}">${escHtml(r.ageRiskLabel)}</span>
+          <div style="font-size:11px;color:var(--lxtd-copy);margin-top:3px;max-width:210px;line-height:1.35;">${escHtml(r.ageAdvice)}</div>
+        </td>
+        <td title="${escHtml(bucketTip)}">
+          <div class="lxtd-age-segs">
+            <span class="lxtd-age-seg${r.b0_30 > 0 ? ' has-val' : ''}" title="0–30天">${r.b0_30}</span>
+            <span class="lxtd-age-seg seg-watch${r.b31_60 > 0 ? ' has-val' : ''}" title="31–60天">${r.b31_60}</span>
+            <span class="lxtd-age-seg seg-danger${r.b61_90 > 0 ? ' has-val' : ''}" title="61–90天">${r.b61_90}</span>
+            <span class="lxtd-age-seg seg-over90${r.age91PlusQty > 0 ? ' has-val' : ''}" title="91天+">${r.age91PlusQty}</span>
+          </div>
+          <div class="lxtd-meta" style="margin-top:3px;">合计 <b>${r.ageTotalQty}</b> 件 · 最老 ${escHtml(r.oldestBucketLabel)}</div>
+        </td>
+        <td class="lxtd-num" style="white-space:nowrap;">
+          <div>估算 <b>${escHtml(estAgeTxt)}</b></div>
+          <div style="font-size:11px;color:${projColor};font-weight:${r.willExceed90 ? '600' : '400'};">售罄：${escHtml(projTxt)}</div>
+        </td>
+        <td class="lxtd-num" style="white-space:nowrap;">
+          <div><b>${showCost ? fmtRmbExact(r.ageTotalCost) : '—'}</b></div>
+          <div class="lxtd-meta">${r.nextMonthStorageFee != null ? `下月仓费 ${escHtml(r.currency)}${r.nextMonthStorageFee.toFixed(2)}` : (r.healthStatus || '—')}</div>
+        </td>
+        <td class="lxtd-num" style="white-space:nowrap;">
+          <div><b>${r.dailyVelocity}</b> 单/天</div>
+          <div class="lxtd-meta">DOS ${escHtml(dosTxt)} · 售罄率 ${escHtml(stTxt)}</div>
+        </td>
+        <td class="lxtd-num" style="white-space:nowrap;">
+          <div>可售 <b>${r.sellable}</b></div>
+          <div class="lxtd-meta">在途 ${r.inbound} · 预留 ${r.reserved}</div>
+        </td>
+      </tr>`;
+    }).join('');
+
+    return `
+      <div class="lxtd-age-toolbar">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:500;">
+            <input type="checkbox" data-field="includeExtraFba" ${state.includeExtraFba ? 'checked' : ''}/>
+            含同店停售/无在售 FBA 滞销库存
+          </label>
+          <span class="lxtd-meta">${extraHint}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span class="lxtd-meta">60天最晚启动清货 · 90天财务扣毛利红线${state.fbaAgeFetchMeta ? ` ｜ ${escHtml(state.fbaAgeFetchMeta)}` : ''}</span>
+          <button type="button" class="lxtd-btn" data-act="reload-age">刷新库龄</button>
+        </div>
+      </div>
+
+      ${ageKpiHtml}
+
+      <div class="lxtd-charts">
+        <div class="lxtd-card">
+          <div class="lxtd-card-title">FBA 库龄分段结构（点击分段筛选下方单品明细）</div>
+          ${bucketBarsHtml}
+          <div style="font-size:11px;color:var(--lxtd-muted);margin-top:6px;">
+            ≥61天合计：<b>${aSum.qty61Plus.toLocaleString('zh-CN')} 件</b>（${fmtPct(aSum.ratio61Plus)}，${aSum.sku61Plus} SKU${showCost ? `，货值 ${fmtRmb(aSum.cost61Plus)}` : ''}）
+          </div>
+        </div>
+        <div class="lxtd-card">
+          <div class="lxtd-card-title">库龄风险 × 测款动销分型（点击任意条筛选明细）</div>
+          ${riskBarsHtml}
+        </div>
+      </div>
+
+      <div class="lxtd-card" style="padding:0;overflow:hidden;margin-bottom:14px;">
+        <div style="padding:10px 14px;border-bottom:1px solid var(--lxtd-line);display:flex;justify-content:space-between;align-items:center;">
+          <span class="lxtd-card-title" style="margin:0;">各店铺库龄横向对比（点击店铺行筛选下方明细）</span>
+          <span class="lxtd-meta">按 91天+ / 61–90天 / 31–60天 件数优先排序；下月预估仓储费按各店原币汇总</span>
+        </div>
+        <div class="lxtd-table-wrap" style="border:none;border-radius:0;max-height:256px;">
+          <table class="lxtd-table">
+            <thead>
+              <tr>
+                <th>店铺名称</th><th>站点</th><th class="lxtd-num">有库龄 SKU</th><th class="lxtd-num">库龄总件数</th>
+                ${showCost ? '<th class="lxtd-num">库龄货值(¥)</th>' : ''}
+                <th class="lxtd-num">0–30天</th><th class="lxtd-num">31–60天</th><th class="lxtd-num">61–90天</th><th class="lxtd-num">91天+</th>
+                <th class="lxtd-num">≥61天占比</th><th class="lxtd-num">预计超90天</th><th class="lxtd-num">下月预估仓费</th>
+              </tr>
+            </thead>
+            <tbody>${storeRowsHtml || `<tr><td colspan="${showCost ? 12 : 11}" style="text-align:center;color:var(--lxtd-muted);padding:20px;">暂无符合条件的数据</td></tr>`}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="lxtd-age-detail-anchor" class="lxtd-pills">${agePillHtml}</div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;font-size:12px;">
+        <select data-field="ageStoreFilter">${ageStoreOptions}</select>
+        <input type="text" data-field="ageSearchKeyword" value="${escHtml(state.ageSearchKeyword)}" placeholder="搜索 MSKU / ASIN / FNSKU / 品名 / 负责人…" style="width:260px;"/>
+        <span style="color:var(--lxtd-muted);">排序：</span>
+        <select data-field="ageSortBy">
+          <option value="risk_priority" ${state.ageSortBy === 'risk_priority' ? 'selected' : ''}>默认库龄风险优先级（91天+/61-90/31-60滞销靠前）</option>
+          <option value="age91_desc" ${state.ageSortBy === 'age91_desc' ? 'selected' : ''}>91天+件数 从高到低</option>
+          <option value="age61_desc" ${state.ageSortBy === 'age61_desc' ? 'selected' : ''}>61天+件数 从高到低</option>
+          <option value="age31_desc" ${state.ageSortBy === 'age31_desc' ? 'selected' : ''}>31–60天件数 从高到低</option>
+          <option value="proj_age_desc" ${state.ageSortBy === 'proj_age_desc' ? 'selected' : ''}>预计售罄库龄 从高到低</option>
+          ${showCost ? `<option value="cost_desc" ${state.ageSortBy === 'cost_desc' ? 'selected' : ''}>库龄货值 从高到低</option>` : ''}
+          <option value="qty_desc" ${state.ageSortBy === 'qty_desc' ? 'selected' : ''}>库龄总件数 从高到低</option>
+          <option value="vel_asc" ${state.ageSortBy === 'vel_asc' ? 'selected' : ''}>真实日均销量 从低到高</option>
+        </select>
+        <span style="margin-left:auto;color:var(--lxtd-muted);">命中 <b>${filtered.length}</b> 条 ｜ 第 ${state.agePage}/${totalPages} 页</span>
+        <button type="button" class="lxtd-btn" data-act="age-prev-page" ${state.agePage <= 1 ? 'disabled' : ''}>上一页</button>
+        <button type="button" class="lxtd-btn" data-act="age-next-page" ${state.agePage >= totalPages ? 'disabled' : ''}>下一页</button>
+      </div>
+      <div class="lxtd-table-wrap" style="max-height:420px;">
+        <table class="lxtd-table">
+          <thead>
+            <tr>
+              <th>商品（MSKU / ASIN / 测款分型）</th>
+              <th>店铺 / 站点</th>
+              <th>库龄风险与处置建议</th>
+              <th>库龄分段（0-30 / 31-60 / 61-90 / 91+）</th>
+              <th class="lxtd-num">估算库龄 / 预计售罄</th>
+              <th class="lxtd-num">库龄货值 / 下月仓费</th>
+              <th class="lxtd-num">真实日均 / DOS</th>
+              <th class="lxtd-num">可售 / 在途 / 预留</th>
+            </tr>
+          </thead>
+          <tbody>${detailRowsHtml || '<tr><td colspan="8" style="text-align:center;color:var(--lxtd-muted);padding:28px;">当前筛选下暂无记录</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
   function renderModal() {
     let overlay = document.getElementById(MODAL_ID);
     if (!state.modalOpen) {
@@ -1582,7 +2806,7 @@
           </span>
           <div>
             <div class="lxtd-title">Listing 测款诊断助手</div>
-            <div class="lxtd-sub">基于开售时间 × 首单时间 × 真实日均销量 × 广告与库存，输出同龄破零率、店铺对比与沉默款整改清单（仅读取当前账号可见数据）</div>
+            <div class="lxtd-sub">基于开售时间 × 首单时间 × 真实日均销量 × 广告库存 × FBA 库龄，输出同龄破零率、店铺对比、沉默款清单与库龄超龄预警（仅读取当前账号可见数据）</div>
           </div>
           <span class="lxtd-version">v${SCRIPT_VERSION} · 纯只读</span>
           <button type="button" class="lxtd-close" data-act="close" title="关闭 (ESC)">×</button>
@@ -1616,16 +2840,17 @@
             <div class="lxtd-tabs">
               <button type="button" class="lxtd-tab ${state.activeTab === 'overview' ? 'active' : ''}" data-act="tab" data-val="overview">总览与店铺横向对比 (${sum.stores.length} 店)</button>
               <button type="button" class="lxtd-tab ${state.activeTab === 'details' ? 'active' : ''}" data-act="tab" data-val="details">四象限与沉默款明细清单 (${sum.totalRows} 条)</button>
+              <button type="button" class="lxtd-tab ${state.activeTab === 'inventory_age' ? 'active' : ''}" data-act="tab" data-val="inventory_age">库龄结构与超龄预警${state.fbaAgeLoading ? ' (加载中…)' : (state.fbaAgeLoaded && state.ageSummary ? ` (${state.ageSummary.activeCount} 条)` : '')}</button>
             </div>
-            ${state.activeTab === 'overview' ? renderOverviewTab(sum) : renderDetailsTab(sum)}
+            ${state.activeTab === 'overview' ? renderOverviewTab(sum) : (state.activeTab === 'details' ? renderDetailsTab(sum) : renderInventoryAgeTab())}
           ` : (!state.loading ? '<div style="text-align:center;color:var(--lxtd-muted);padding:60px 20px;">点击上方「重新诊断」拉取当前范围 Listing 开展测款诊断。</div>' : '')}
         </div>
 
         <div class="lxtd-footer">
           <div>${escHtml(state.progressText || (state.lastFetchDesc ? `当前数据：${state.lastFetchDesc}` : '就绪'))}</div>
           <div style="display:flex;gap:8px;">
-            <button type="button" class="lxtd-btn" data-act="export-csv" ${!sum || state.loading ? 'disabled' : ''}>导出明细 CSV</button>
-            <button type="button" class="lxtd-btn lxtd-btn-primary" data-act="export-xlsx" ${!sum || state.loading ? 'disabled' : ''}>导出双表 Excel (.xlsx)</button>
+            <button type="button" class="lxtd-btn" data-act="export-csv" ${!sum || state.loading || (state.activeTab === 'inventory_age' && (!state.fbaAgeLoaded || state.fbaAgeLoading)) ? 'disabled' : ''}>${state.activeTab === 'inventory_age' ? '导出库龄明细 CSV' : '导出明细 CSV'}</button>
+            <button type="button" class="lxtd-btn lxtd-btn-primary" data-act="export-xlsx" ${!sum || state.loading || (state.activeTab === 'inventory_age' && state.fbaAgeLoading) ? 'disabled' : ''}>${state.fbaAgeLoaded && state.ageSummary ? '导出四表 Excel (.xlsx)' : '导出双表 Excel (.xlsx)'}</button>
             <button type="button" class="lxtd-btn" data-act="close">关闭</button>
           </div>
         </div>
@@ -1661,7 +2886,25 @@
     if (act === 'close') closeModal();
     else if (act === 'run') runDiagnosis();
     else if (act === 'cancel') { state.cancelRequested = true; renderModal(); }
-    else if (act === 'tab') { state.activeTab = actEl.getAttribute('data-val') || 'overview'; renderModal(); }
+    else if (act === 'tab') {
+      const nextTab = actEl.getAttribute('data-val') || 'overview';
+      state.activeTab = nextTab;
+      renderModal();
+      if (nextTab === 'inventory_age' && !state.fbaAgeLoaded && !state.fbaAgeLoading && !state.loading && state.summary) {
+        loadInventoryAge();
+      }
+    }
+    else if (act === 'reload-age') { loadInventoryAge(true); }
+    else if (act === 'set-age-risk') { state.ageRiskFilter = actEl.getAttribute('data-val') || 'all'; state.agePage = 1; renderModal(); }
+    else if (act === 'jump-age-store') {
+      state.ageStoreFilter = actEl.getAttribute('data-sid') || 'all';
+      state.agePage = 1;
+      renderModal();
+      const anchor = document.getElementById('lxtd-age-detail-anchor');
+      if (anchor && typeof anchor.scrollIntoView === 'function') anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    else if (act === 'age-prev-page') { if (state.agePage > 1) { state.agePage -= 1; renderModal(); } }
+    else if (act === 'age-next-page') { state.agePage += 1; renderModal(); }
     else if (act === 'set-cat') { state.categoryFilter = actEl.getAttribute('data-val') || 'all'; state.page = 1; renderModal(); }
     else if (act === 'pending-all') {
       state.activeTab = 'details';
@@ -1719,17 +2962,37 @@
       state.sortBy = el.value;
       state.page = 1;
       renderModal();
+    } else if (f === 'includeExtraFba') {
+      state.includeExtraFba = !!el.checked;
+      if (!state.includeExtraFba && state.ageRiskFilter === 'extra_fba') state.ageRiskFilter = 'all';
+      recomputeInventoryAge();
+      renderModal();
+    } else if (f === 'ageStoreFilter') {
+      state.ageStoreFilter = el.value;
+      state.agePage = 1;
+      renderModal();
+    } else if (f === 'ageSortBy') {
+      state.ageSortBy = el.value;
+      state.agePage = 1;
+      renderModal();
     }
   }
 
   function onInput(e) {
     const modal = document.getElementById(MODAL_ID);
     if (!modal || !modal.contains(e.target)) return;
-    if (e.target.getAttribute('data-field') === 'searchKeyword') {
+    const field = e.target.getAttribute('data-field');
+    if (field === 'searchKeyword') {
       state.searchKeyword = e.target.value;
       state.page = 1;
       renderModal();
       const inp = document.querySelector(`#${MODAL_ID} [data-field="searchKeyword"]`);
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    } else if (field === 'ageSearchKeyword') {
+      state.ageSearchKeyword = e.target.value;
+      state.agePage = 1;
+      renderModal();
+      const inp = document.querySelector(`#${MODAL_ID} [data-field="ageSearchKeyword"]`);
       if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
     }
   }
@@ -1753,7 +3016,7 @@
     btn.type = 'button';
     btn.className = 'el-button el-button--default el-button--compact is-round';
     btn.textContent = '测款诊断';
-    btn.title = '一键开展 Listing 测款完整诊断（7/14天同龄破零率、店铺对比、四象限与沉默款预警清单）';
+    btn.title = '一键开展 Listing 测款与库存库龄诊断（7/14天同龄破零率、店铺对比、四象限沉默款预警与库龄结构分析）';
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       openModal();
@@ -1777,8 +3040,11 @@
     openModal,
     closeModal,
     runDiagnosis,
+    loadInventoryAge,
     recomputeLocal,
+    recomputeInventoryAge,
     getFilteredDetailRows,
+    getFilteredAgeRows,
     exportXlsx,
     exportCsv,
     teardown() {

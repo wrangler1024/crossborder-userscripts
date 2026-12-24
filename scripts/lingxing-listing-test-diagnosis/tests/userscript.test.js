@@ -369,3 +369,235 @@ test('同店同 MSKU 旧行排在前时，保留本次刊登且只统计一次',
   assert.equal(scope.historical, 1);
   assert.deepEqual(scope.included, [current]);
 });
+
+test('库龄分段标准化、271-365 合并、子行展开及脱敏货值优雅降级', () => {
+  const masked = Core.normalizeFbaAgeRow({
+    sid: 10, seller_name: '测试店-US-张三', seller_sku: 'SKU-MASK', asin: 'B0MASK', fnsku: 'X001',
+    afn_fulfillable_quantity: 12,
+    inv_age_0_to_30_days: 5, inv_age_31_to_60_days: 4, inv_age_271_to_330_days: 2, inv_age_331_to_365_days: 1,
+    inv_age_0_to_30_price: '***', inv_age_31_to_60_price: '', total_cost: '***',
+    sell_through: '-1.00', recommended_action: 'Go to Stranded',
+  }, new Map([[10, { sid: 10, name: '测试店-US-张三', country: '美国' }]]));
+  assert.equal(masked.country, '美国');
+  assert.equal(masked.b271_365, 3);
+  assert.equal(masked.ageTotalQty, 12);
+  assert.equal(masked.ageTotalCost, null);
+  assert.equal(masked.totalStockCost, null);
+  assert.equal(masked.sellThrough, null);
+  assert.equal(masked.isStranded, true);
+  assert.equal(masked.principal, '张三');
+
+  const indexed = Core.indexFbaAgeRows([
+    {
+      sid: 10, seller_sku: 'PARENT', inv_age_0_to_30_days: 3,
+      children: [{ sid: 11, seller_sku: 'CHILD-EU', inv_age_61_to_90_days: 7, inv_age_61_to_90_price: '700.50' }],
+    },
+    { sid: 10, seller_sku: 'PARENT', inv_age_0_to_30_days: 8, inv_age_0_to_30_price: '80.00' },
+  ]);
+  assert.equal(indexed.get('10|PARENT').b0_30, 8);
+  assert.equal(indexed.get('11|CHILD-EU').b61_90, 7);
+  assert.equal(indexed.get('11|CHILD-EU').ageTotalCost, 700.5);
+});
+
+test('库龄风险 7 级分类与预计售罄库龄遵循 60/90 天业务红线', () => {
+  const mkListing = (msku, onSale, vel, sellable = 20, firstOrder = '2026-11-20') => Core.diagnoseRow(Core.normalizeRow({
+    store_id: 1, seller_name: '测试店-CA-运营', marketplace: '加拿大', msku, asin: 'B0' + msku,
+    status: 1, fulfillment_channel_type: 'FBA', open_date: '2026-08-01',
+    on_sale_time: onSale, first_order_time: firstOrder, afn_fulfillable_quantity: sellable,
+    thirty_volume: Math.round(vel * 30), fourteen_volume: Math.round(vel * 14),
+  }), TODAY);
+
+  const mkFba = (msku, extra) => Core.normalizeFbaAgeRow({
+    sid: 1, seller_name: '测试店-CA-运营', seller_sku: msku, asin: 'B0' + msku, afn_fulfillable_quantity: 20, ...extra,
+  });
+
+  // 1. 91+ over_90
+  const r91 = Core.diagnoseInventoryAgeRow(mkListing('A91', '2026-09-01', 0.5), mkFba('A91', { inv_age_91_to_180_days: 4, inv_age_91_to_180_price: '400' }));
+  assert.equal(r91.ageRisk, 'over_90');
+  assert.equal(r91.willExceed90, true);
+  assert.match(r91.ageAdvice, /财务扣毛利/);
+
+  // 2. 61-90 danger_61_90
+  const r61 = Core.diagnoseInventoryAgeRow(mkListing('A61', '2026-10-05', 0.5), mkFba('A61', { inv_age_61_to_90_days: 8, inv_age_61_to_90_price: '800' }));
+  assert.equal(r61.ageRisk, 'danger_61_90');
+  assert.match(r61.ageAdvice, /60 天清货启动线/);
+
+  // 3. 31-60 zero-sales stalled
+  const r31Stall = Core.diagnoseInventoryAgeRow(mkListing('A31S', '2026-11-05', 0, 15, ''), mkFba('A31S', { inv_age_31_to_60_days: 15, inv_age_31_to_60_price: '300' }));
+  assert.equal(r31Stall.ageRisk, 'warn_31_60_stalled');
+  assert.equal(r31Stall.selloutStalled, true);
+  assert.equal(r31Stall.willExceed90, true);
+
+  // 4. 31-60 slow (ageDays=38, 60 units / 0.5/day -> 38+120=158 > 90)
+  const r31Slow = Core.diagnoseInventoryAgeRow(mkListing('A31L', '2026-11-05', 0.5, 60), mkFba('A31L', { inv_age_31_to_60_days: 60, inv_age_31_to_60_price: '1200' }));
+  assert.equal(r31Slow.ageRisk, 'warn_31_60_slow');
+  assert.equal(r31Slow.willExceed90, true);
+  assert.ok(r31Slow.projectedSelloutAge > 90);
+
+  // 5. 31-60 healthy velocity (ageDays=38, 20 units / 1.0/day -> 58 <= 90)
+  const r31Ok = Core.diagnoseInventoryAgeRow(mkListing('A31OK', '2026-11-05', 1.0, 20), mkFba('A31OK', { inv_age_31_to_60_days: 20 }));
+  assert.equal(r31Ok.ageRisk, 'watch_31_60_ok');
+  assert.equal(r31Ok.willExceed90, false);
+
+  // 6. 0-30 fresh cold-start (< 7 days, 0 orders -> NOT willExceed90)
+  const rFresh = Core.diagnoseInventoryAgeRow(mkListing('A0', '2026-12-10', 0, 20, ''), mkFba('A0', { inv_age_0_to_30_days: 20 }));
+  assert.equal(rFresh.ageRisk, 'fresh_0_30');
+  assert.equal(rFresh.willExceed90, false);
+  assert.equal(rFresh.selloutStalled, false);
+
+  // 7. no_age_data with sellable > 0
+  const rNoAge = Core.diagnoseInventoryAgeRow(mkListing('ANO', '2026-12-10', 0, 10, ''), mkFba('ANO', { inv_age_0_to_30_days: 0 }));
+  assert.equal(rNoAge.ageRisk, 'no_age_data');
+  assert.match(rNoAge.ageAdvice, /待亚马逊同步快照/);
+});
+
+test('同店停售/无在售 FBA 滞销库存默认排除、勾选纳入，且跨店记录不混入', () => {
+  const diagnosed = [
+    Core.diagnoseRow(Core.normalizeRow({
+      store_id: 1, seller_name: 'Store1', marketplace: 'US', msku: 'ACTIVE-1', open_date: '2026-10-01',
+      on_sale_time: '2026-11-01', first_order_time: '2026-11-03', status: 1, fulfillment_channel_type: 'FBA',
+      afn_fulfillable_quantity: 10, thirty_volume: 15, fourteen_volume: 7,
+    }), TODAY),
+  ];
+  const fbaMap = Core.indexFbaAgeRows([
+    { sid: 1, seller_name: 'Store1', seller_sku: 'ACTIVE-1', inv_age_0_to_30_days: 10, inv_age_0_to_30_price: '100' },
+    { sid: 1, seller_name: 'Store1', seller_sku: 'STRANDED-1', inv_age_91_to_180_days: 5, inv_age_91_to_180_price: '500', recommended_action: 'Go to Stranded', afn_fulfillable_quantity: 5 },
+    { sid: 2, seller_name: 'OtherStore', seller_sku: 'OTHER-1', inv_age_91_to_180_days: 9, inv_age_91_to_180_price: '900' },
+  ]);
+
+  const off = Core.buildInventoryAgeAnalysis(diagnosed, fbaMap, { includeExtraFba: false, coveredSids: [1] });
+  assert.equal(off.rows.length, 1);
+  assert.equal(off.summary.extraFbaCount, 1);
+  assert.equal(off.summary.extraFbaAged61PlusCount, 1);
+  assert.equal(off.summary.qty91Plus, 0);
+
+  const on = Core.buildInventoryAgeAnalysis(diagnosed, fbaMap, { includeExtraFba: true, coveredSids: [1] });
+  assert.equal(on.rows.length, 2);
+  assert.equal(on.summary.qty91Plus, 5);
+  assert.equal(on.summary.cost91Plus, 500);
+  const extra = on.rows.find((r) => r.msku === 'STRANDED-1');
+  assert.equal(extra.isExtraFba, true);
+  assert.equal(extra.ageRisk, 'over_90');
+  assert.equal(extra.categoryLabel, '无在售(Stranded)');
+});
+
+test('四表 XLSX 与库龄 CSV 导出支持货值列动态显隐及公式注入防护', () => {
+  const diagnosed = [
+    Core.diagnoseRow(Core.normalizeRow({
+      store_id: 1, seller_name: 'StoreA', marketplace: 'CA', msku: '=EVIL', asin: 'B0EVIL', local_name: '含,逗号',
+      open_date: '2026-10-01', on_sale_time: '2026-10-10', status: 1, fulfillment_channel_type: 'FBA',
+      afn_fulfillable_quantity: 12,
+    }), TODAY),
+  ];
+  const sum = Core.summarizeDiagnosis(diagnosed);
+  const fbaWithCost = Core.indexFbaAgeRows([
+    { sid: 1, seller_name: 'StoreA', seller_sku: '=EVIL', asin: 'B0EVIL', inv_age_61_to_90_days: 12, inv_age_61_to_90_price: '1234.56' },
+  ]);
+  const analysisWithCost = Core.buildInventoryAgeAnalysis(diagnosed, fbaWithCost);
+  const xlsx4 = new TextDecoder().decode(Core.buildDiagnosisXlsx(sum, diagnosed, Core.DEFAULT_CONFIG, {
+    ageSummary: analysisWithCost.summary,
+    ageRows: analysisWithCost.rows,
+  }));
+  assert.ok(xlsx4.includes('店铺测款汇总'));
+  assert.ok(xlsx4.includes('单品测款诊断明细'));
+  assert.ok(xlsx4.includes('店铺库龄汇总'));
+  assert.ok(xlsx4.includes('单品库龄诊断明细'));
+  assert.ok(xlsx4.includes('库龄总货值(¥)'));
+  assert.ok(xlsx4.includes('1234.56'));
+
+  const csvWithCost = Core.buildInventoryAgeCsv(analysisWithCost.rows, analysisWithCost.summary.hasCostData);
+  assert.ok(csvWithCost.startsWith('\uFEFF'));
+  assert.ok(csvWithCost.includes("'=EVIL"));
+  assert.ok(csvWithCost.includes('库龄总货值(¥)'));
+
+  const fbaMasked = Core.indexFbaAgeRows([
+    { sid: 1, seller_name: 'StoreA', seller_sku: '=EVIL', asin: 'B0EVIL', inv_age_61_to_90_days: 12, inv_age_61_to_90_price: '***', total_cost: '***' },
+  ]);
+  const analysisMasked = Core.buildInventoryAgeAnalysis(diagnosed, fbaMasked);
+  assert.equal(analysisMasked.summary.hasCostData, false);
+  const csvNoCost = Core.buildInventoryAgeCsv(analysisMasked.rows, analysisMasked.summary.hasCostData);
+  assert.doesNotMatch(csvNoCost, /库龄总货值/);
+});
+
+test('库龄页签按需懒加载、支持勾选停售库存与分段筛选，权限报错不破坏前两页', async (t) => {
+  const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
+    url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const fbaCalls = [];
+  let failFba = false;
+
+  document.querySelector('#app').__vue__ = {
+    $options: { name: 'ScListing' },
+    getParams: () => ({ sids: '1' }),
+    $get: async () => ({ sellers: [{ sid: 1, name: 'Store1-CA-测试', country: '加拿大' }] }),
+    $gwPost: async () => ({
+      code: 1,
+      data: {
+        total: 2,
+        list: [
+          { store_id: 1, seller_name: 'Store1-CA-测试', marketplace: '加拿大', msku: 'M-31', asin: 'B031', open_date: '2026-10-01', on_sale_time: '2026-11-01', status: 1, fulfillment_channel_type: 'FBA', afn_fulfillable_quantity: 20 },
+          { store_id: 1, seller_name: 'Store1-CA-测试', marketplace: '加拿大', msku: 'M-0', asin: 'B000', open_date: '2026-12-01', on_sale_time: '2026-12-10', status: 1, fulfillment_channel_type: 'FBA', afn_fulfillable_quantity: 15 },
+        ],
+      },
+    }),
+    $post: async (path, payload) => {
+      fbaCalls.push([path, payload]);
+      if (failFba) return { code: 0, msg: '无访问权限' };
+      return {
+        code: 1,
+        data: {
+          total: 3,
+          list: [
+            { sid: 1, seller_name: 'Store1-CA-测试', seller_sku: 'M-31', asin: 'B031', fnsku: 'X031', afn_fulfillable_quantity: 20, inv_age_31_to_60_days: 20, inv_age_31_to_60_price: '600.00' },
+            { sid: 1, seller_name: 'Store1-CA-测试', seller_sku: 'M-0', asin: 'B000', fnsku: 'X000', afn_fulfillable_quantity: 15, inv_age_0_to_30_days: 15, inv_age_0_to_30_price: '300.00' },
+            { sid: 1, seller_name: 'Store1-CA-测试', seller_sku: 'M-STRAND', asin: 'B099', fnsku: 'X099', afn_fulfillable_quantity: 4, inv_age_91_to_180_days: 4, inv_age_91_to_180_price: '400.00', recommended_action: 'Go to Stranded' },
+          ],
+        },
+      };
+    },
+  };
+
+  window.eval(fs.readFileSync(require.resolve('../lingxing-listing-test-diagnosis.user.js'), 'utf8'));
+  const api = window.__lxTestDiag;
+  t.after(() => { api.teardown(); window.close(); });
+  api.state.modalOpen = true;
+  await api.runDiagnosis();
+
+  // 1. Lazy load: opening & diagnosing does NOT call /api/storage/fbaLists yet
+  assert.equal(fbaCalls.length, 0);
+  assert.match(document.querySelector('[data-act="export-xlsx"]').textContent, /双表/);
+
+  // 2. Click Tab 3 triggers lazy fetch with sid filter
+  document.querySelector('[data-act="tab"][data-val="inventory_age"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(fbaCalls.length, 1);
+  assert.equal(fbaCalls[0][0], '/api/storage/fbaLists');
+  assert.equal(fbaCalls[0][1].sid, '1');
+  assert.equal(fbaCalls[0][1].is_hide_zero_stock, 1);
+  assert.equal(api.state.ageSummary.activeCount, 2);
+  assert.equal(api.state.ageSummary.extraFbaCount, 1);
+  assert.match(document.querySelector('[data-act="export-xlsx"]').textContent, /四表/);
+  assert.match(document.querySelector('[data-act="export-csv"]').textContent, /库龄明细 CSV/);
+
+  // 3. Toggle includeExtraFba adds Stranded SKU without extra API call
+  const chk = document.querySelector('[data-field="includeExtraFba"]');
+  chk.checked = true;
+  chk.dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.equal(fbaCalls.length, 1);
+  assert.equal(api.state.ageSummary.activeCount, 3);
+  assert.equal(api.state.ageSummary.qty91Plus, 4);
+
+  // 4. Drill into 91+ bucket bar & search by FNSKU
+  document.querySelector('[data-act="set-age-risk"][data-val="bucket:b91_180"]').click();
+  assert.equal(api.getFilteredAgeRows().length, 1);
+  assert.equal(api.getFilteredAgeRows()[0].msku, 'M-STRAND');
+
+  // 5. Permission failure on reload keeps overview/details intact and shows permission hint
+  failFba = true;
+  document.querySelector('[data-act="reload-age"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.match(api.state.fbaAgeError, /FBA库存明细/);
+  assert.equal(api.state.summary.totalRows, 2);
+});
