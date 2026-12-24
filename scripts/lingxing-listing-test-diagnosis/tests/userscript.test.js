@@ -745,8 +745,10 @@ test('方案2：单品行点击「查FIFO」按需拉取分类账更新页面并
   assert.equal(ledgerCalls.length, 0);
   assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /补货新批/);
 
-  // Click 查FIFO button
+  // Click 查FIFO button -> immediately opens right-side slide-over drawer and fetches ledger
   document.querySelector('[data-act="query-fifo"]').click();
+  assert.equal(api.state.fifoDrawerKey, '1|M-FIFO');
+  assert.ok(document.querySelector('.lxtd-drawer'));
   await new Promise((r) => setTimeout(r, 60));
   assert.ok(ledgerCalls.length >= 1);
   assert.deepEqual([...ledgerCalls[0].sellerIds], ['ASELLERCA']);
@@ -755,8 +757,27 @@ test('方案2：单品行点击「查FIFO」按需拉取分类账更新页面并
   const fifo = api.state.fifoCache.get('1|M-FIFO');
   assert.equal(fifo.oldestDate, '2026-11-10');
   assert.equal(fifo.lots[0].remQty, 25);
+  assert.equal(fifo.recentEvents.length, 1);
+  assert.match(document.querySelector('.lxtd-drawer').textContent, /当前剩余 FIFO 批次明细/);
+  assert.match(document.querySelector('.lxtd-drawer').textContent, /2026-11-10/);
+  assert.match(document.querySelector('.lxtd-drawer').textContent, /FBA 库存分类账进出流水/);
   assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /FIFO/);
   assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /入库 11-10\(25\)/);
+
+  // ESC closes drawer first without closing main modal
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(api.state.fifoDrawerKey, '');
+  assert.equal(api.state.modalOpen, true);
+  assert.equal(document.querySelector('.lxtd-drawer'), null);
+
+  // Re-open cached drawer via 明细 button without extra API calls
+  const callsBeforeReopen = ledgerCalls.length;
+  document.querySelector('[data-act="open-fifo-drawer"]').click();
+  assert.equal(api.state.fifoDrawerKey, '1|M-FIFO');
+  assert.ok(document.querySelector('.lxtd-drawer'));
+  assert.equal(ledgerCalls.length, callsBeforeReopen);
+  document.querySelector('[data-act="close-fifo-drawer"]').click();
+  assert.equal(api.state.fifoDrawerKey, '');
 
   // Export includes FIFO batch detail
   const csv = api.core.buildInventoryAgeCsv(api.getFilteredAgeRows(), true, api.state.fifoCache);
