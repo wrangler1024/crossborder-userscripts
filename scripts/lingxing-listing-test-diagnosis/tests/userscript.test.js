@@ -1114,6 +1114,15 @@ test('v0.6.0：浏览器分类账无权限时改走广州云端只读桥（带�
   assert.equal(firstDetail.opts.credentials, 'omit');
   assert.match(api.state.fbaAgeFetchMeta, /云端分类账/);
 
+  // 页面上直接展示两个指标的口径，区别于悬停提示
+  const metricDefs = document.querySelector('[data-role="age-metric-defs"]');
+  assert.ok(metricDefs);
+  assert.match(metricDefs.textContent, /可售天数 = 当前 FBA 可售 ÷ 真实日均销量/);
+  assert.match(metricDefs.textContent, /当前最老批次库龄 \+ 库龄总件数 ÷ 真实日均销量/);
+  const selloutTip = document.querySelector('.lxtd-tip[title^="预计售罄库龄 ="]');
+  assert.ok(selloutTip);
+  assert.match(selloutTip.textContent, /售罄：/);
+
   // open drawer -> summary must use cloud too (no extra browser permission attempt), and show daily flow
   document.querySelector('[data-act="open-fifo-drawer"]').click();
   await new Promise((r) => setTimeout(r, 120));

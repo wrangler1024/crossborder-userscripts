@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.6.1
+// @version      0.6.2
 // @description  在领星「销售 → Listing」页面一键开展全量精铺测款与 FIFO 库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、FBA 可售/在途库存与 FBA 入库/云端 OpenAPI 分类账/货件接收先进先出（FIFO）批次，直接按 FIFO 口径输出全店库龄分段、精确库龄天数与红线倒计时，并支持点击单品在右侧抽屉查看剩余批次、货件号及分类账进出流水，一键导出多 Sheet Excel 与 CSV（只读）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
@@ -18,7 +18,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.6.1';
+  const SCRIPT_VERSION = '0.6.2';
   const CLOUD_LEDGER_BASE = 'https://ledger.samforo.icu';
   const CLOUD_LEDGER_TIMEOUT_MS = 60000;
   const LISTING_PAGE_SIZE = 200;
@@ -3400,7 +3400,7 @@
           <div class="lxtd-meta">14d:${r.vol14} / 30d:${r.vol30}</div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
-          <div>可售 <b>${r.sellable}</b>${r.dos != null ? ` <span class="lxtd-tip" style="color:${r.dos < 21 ? 'var(--lxtd-red)' : 'var(--lxtd-muted)'};font-size:11px;" title="可售天数 = 当前FBA可售 ÷ 真实日均销量（估算当前现货还能卖几天，不含在途和预留）">(${r.dos}天)</span>` : ''}</div>
+          <div>可售 <b>${r.sellable}</b>${r.dos != null ? ` <span class="lxtd-tip" style="color:${r.dos < 21 ? 'var(--lxtd-red)' : 'var(--lxtd-muted)'};font-size:11px;" title="可售天数 = 当前FBA可售 ÷ 真实日均销量（从今天起还能卖几天，不含在途和预留）">(${r.dos}天)</span>` : ''}</div>
           <div class="lxtd-meta">在途 ${r.inbound} · 预留 ${r.reserved}</div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
@@ -3439,7 +3439,7 @@
               <th>开售 / 首单日</th>
               <th class="lxtd-num">破零耗时 / 在售</th>
               <th class="lxtd-num"><span class="lxtd-tip" title="真实日均销量 = max(近30天销量, 近14天销量) ÷ min(30, 已开售天数)">真实日均</span> / 销量</th>
-              <th class="lxtd-num">可售(<span class="lxtd-tip" title="可售天数 = 当前FBA可售 ÷ 真实日均销量（估算现货可卖天数，不含在途与预留）">可售天数</span>) / 在途</th>
+              <th class="lxtd-num">可售(<span class="lxtd-tip" title="可售天数 = 当前FBA可售 ÷ 真实日均销量（从今天起还能卖几天，不含在途与预留）">可售天数</span>) / 在途</th>
               <th class="lxtd-num">售价 / 评分 / 30d广告</th>
             </tr>
           </thead>
@@ -3705,7 +3705,7 @@
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
           <div>${agePrimaryHtml}</div>
-          <div style="font-size:11px;color:${projColor};font-weight:${r.willExceed90 ? '600' : '400'};">${ageSubPrefix ? `<span class="lxtd-meta" style="font-weight:400;">${ageSubPrefix} · </span>` : ''}售罄：${escHtml(projTxt)}</div>
+          <div style="font-size:11px;color:${projColor};font-weight:${r.willExceed90 ? '600' : '400'};">${ageSubPrefix ? `<span class="lxtd-meta" style="font-weight:400;">${ageSubPrefix} · </span>` : ''}<span class="lxtd-tip" title="预计售罄库龄 = 当前最老批次库龄 + 库龄总件数 ÷ 真实日均销量（卖完时最老批次达到的库龄，已含累计库龄；不是从今天起算的可售天数）">售罄：${escHtml(projTxt)}</span></div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
           <div><b>${showCost ? fmtRmbExact(r.ageTotalCost) : '—'}</b></div>
@@ -3715,7 +3715,7 @@
           <div>
             <span class="lxtd-tip" title="真实日均销量 = max(近30天销量, 近14天销量) ÷ min(30, 已开售天数)"><b>${r.dailyVelocity}</b> 单/天</span>
             <span class="lxtd-meta"> · </span>
-            <span class="lxtd-tip" style="color:${r.dos != null && r.dos < 21 ? 'var(--lxtd-red)' : 'var(--lxtd-ink)'};" title="可售天数 = 当前FBA可售 ÷ 真实日均销量（估算当前现货按近期销速还能卖几天，不含在途与预留）">可售天数 <b>${r.dos != null ? r.dos + '天' : '—'}</b></span>
+            <span class="lxtd-tip" style="color:${r.dos != null && r.dos < 21 ? 'var(--lxtd-red)' : 'var(--lxtd-ink)'};" title="可售天数 = 当前FBA可售 ÷ 真实日均销量（从今天起还能卖几天，不含在途与预留）">可售天数 <b>${r.dos != null ? r.dos + '天' : '—'}</b></span>
           </div>
           <div class="lxtd-meta">
             <span class="lxtd-tip" title="亚马逊历史供货天数（取近30天短期与近90天长期中的较大值：日均库存÷日均发货；低于28天可能触发低量库存费）">历史DOS ${escHtml(dosTxt)}</span>
@@ -3783,6 +3783,10 @@
         </div>
       </div>
 
+      <div class="lxtd-meta" data-role="age-metric-defs" style="line-height:1.7;margin:-2px 0 10px;">
+        <b>指标口径：</b>可售天数 = 当前 FBA 可售 ÷ 真实日均销量（从今天起还能卖几天，不含在途与预留）；预计售罄库龄（行内「售罄：X 天」）= 当前最老批次库龄 + 库龄总件数 ÷ 真实日均销量（卖完时最老批次达到的库龄，已含累计库龄，通常会大于可售天数）。没有 FIFO 明细时用开售日期与库龄段估算（可能偏低）。
+      </div>
+
       <div id="lxtd-age-detail-anchor" class="lxtd-pills">${agePillHtml}</div>
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;font-size:12px;">
         <select data-field="ageStoreFilter">${ageStoreOptions}</select>
@@ -3811,11 +3815,11 @@
               <th>店铺 / 站点</th>
               <th>库龄风险与处置建议</th>
               <th>库龄分段（${aSum.fifoMatchedSkus > 0 ? 'FIFO：' : ''}0-30 / 31-60 / 61-90 / 91+）</th>
-              <th class="lxtd-num" title="首页库龄分段与天数已直接按领星 FBA 入库分类账先进先出（FIFO）反推；无分类账记录时自动回退开售日期与亚马逊分段；点击行内「明细」在右侧抽屉查看完整剩余批次、货件号与进出流水">
+              <th class="lxtd-num" title="首页库龄分段与天数已直接按领星 FBA 入库分类账先进先出（FIFO）反推；无分类账记录时自动回退开售日期与亚马逊分段；点击行内「明细」在右侧抽屉查看完整剩余批次、货件号与进出流水。预计售罄库龄 = 当前最老批次库龄 + 库龄总件数 ÷ 真实日均销量（卖完时最老批次达到的库龄）">
                 <span class="lxtd-tip">FIFO 库龄天数 / 预计售罄</span>
               </th>
               <th class="lxtd-num">库龄货值 / 下月仓费</th>
-              <th class="lxtd-num" title="真实日均=近30/14天较大销量÷实际开售天数(上限30)；可售天数=当前可售÷真实日均；历史DOS=亚马逊30/90天历史供货天数较大值(低量库存费口径)；售罄率=90天出库÷日均库存比值">
+              <th class="lxtd-num" title="真实日均=近30/14天较大销量÷实际开售天数(上限30)；可售天数=当前FBA可售÷真实日均(从今天起算，不含在途/预留)；历史DOS=亚马逊30/90天历史供货天数较大值(低量库存费口径)；售罄率=90天出库÷日均库存比值">
                 <span class="lxtd-tip">真实日均 / 可售天数 / 历史DOS</span>
               </th>
               <th class="lxtd-num">可售 / 在途 / 预留</th>
