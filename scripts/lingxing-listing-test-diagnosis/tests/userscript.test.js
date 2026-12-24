@@ -1001,3 +1001,127 @@ test('v0.5.1：无分类账权限时自动无缝切换至 FBA 货件接收批次
   assert.match(document.querySelector('.lxtd-drawer').textContent, /FBA-SHIP-1/);
   assert.match(document.querySelector('.lxtd-drawer').textContent, /已基于「FBA 货件接收记录」核算完成/);
 });
+
+test('v0.6.0：云端分类账上下文取自 cookie 并安全编码（base64url JSON）', () => {
+  const ctx = Core.cloudContextFromCookieString('foo=1; authToken=abc123; zid=42; uid=157508; company_id=9; envKey=env-1');
+  assert.equal(ctx.authToken, 'abc123');
+  assert.equal(ctx.zid, '42');
+  assert.equal(ctx.uid, '157508');
+  assert.equal(ctx.companyId, '9');
+  assert.equal(ctx.envKey, 'env-1');
+  assert.equal(Core.cloudContextFromCookieString('foo=1'), null);
+  assert.equal(Core.cloudContextFromCookieString(''), null);
+
+  const encoded = Core.encodeCloudContext({ ...ctx, userName: '超级管理员' });
+  assert.match(encoded, /^[A-Za-z0-9_-]+$/);
+  const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+  assert.equal(decoded.authToken, 'abc123');
+  assert.equal(decoded.userName, '超级管理员');
+});
+
+test('v0.6.0：浏览器分类账无权限时改走广州云端只读桥（带登录态，仍按可见店铺清单）', async (t) => {
+  const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
+    url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const { document } = window;
+  document.cookie = 'authToken=tok-v6; path=/';
+  document.cookie = 'zid=42; path=/';
+  document.cookie = 'uid=157508; path=/';
+  document.cookie = 'company_id=157508; path=/';
+  document.cookie = 'envKey=env-1; path=/';
+  window.TextEncoder = TextEncoder;
+
+  const cloudCalls = [];
+  let detailCalls = 0;
+  let summaryCalls = 0;
+  window.fetch = async (url, opts) => {
+    cloudCalls.push({ url: String(url), opts });
+    const payload = JSON.parse(opts.body || '{}');
+    if (String(url).endsWith('/v1/ledger/detail')) {
+      detailCalls += 1;
+      const records = detailCalls === 1 ? [{
+        sellerId: 'S1', location: 'CA', msku: 'M1', date: '2026-11-10', quantity: 30,
+        referenceId: 'FBA-CLOUD', fulfillmentCenter: 'YOW3',
+      }] : [];
+      return { ok: true, status: 200, json: async () => ({ ok: true, code: 1,
+        data: { total: records.length, records } }) };
+    }
+    if (String(url).endsWith('/v1/ledger/summary')) {
+      summaryCalls += 1;
+      const records = summaryCalls === 1 ? [
+        { date: '2026-11-10', startingWarehouseBalance: 0, endingWareHouseBalance: 30, receipts: 30 },
+        { date: '2026-12-01', startingWarehouseBalance: 30, endingWareHouseBalance: 20, customerShipments: -10 },
+      ] : [];
+      return { ok: true, status: 200, json: async () => ({ ok: true, code: 1,
+        data: { total: records.length, records } }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  document.querySelector('#app').__vue__ = {
+    $options: { name: 'ScListing' },
+    getParams: () => ({ sids: '1' }),
+    $get: async () => ({ sellers: [{ sid: 1, name: 'Store-CA', country: '加拿大' }] }),
+    $gwPost: async (path) => {
+      if (path === '/cost/center/ods/detail/query' || path === '/cost/center/ods/summary/query') {
+        return { code: 0, msg: '暂无操作权限，请先开启权限' };
+      }
+      return {
+        code: 1,
+        data: {
+          total: 1,
+          list: [{
+            store_id: 1, seller_name: 'Store-CA', marketplace: '加拿大', msku: 'M1', asin: 'B0M1',
+            open_date: '2026-09-01', on_sale_time: '2026-09-15', status: 1, fulfillment_channel_type: 'FBA',
+            afn_fulfillable_quantity: 20, thirty_volume: 10, fourteen_volume: 5,
+          }],
+        },
+      };
+    },
+    $post: async () => ({
+      code: 1,
+      data: {
+        total: 1,
+        list: [{
+          sid: 1, seller_id: 'S1', seller_name: 'Store-CA', seller_sku: 'M1', asin: 'B0M1',
+          afn_fulfillable_quantity: 20, inv_age_31_to_60_days: 20,
+        }],
+      },
+    }),
+  };
+  window.eval(fs.readFileSync(require.resolve('../lingxing-listing-test-diagnosis.user.js'), 'utf8'));
+  const api = window.__lxTestDiag;
+  t.after(() => { api.teardown(); window.close(); });
+  api.state.modalOpen = true;
+  await api.runDiagnosis();
+  document.querySelector('[data-act="tab"][data-val="inventory_age"]').click();
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(api.state.fifoReceiptSource, 'ledger');
+  assert.equal(api.state.fifoLedgerVia, 'cloud');
+  assert.equal(api.state.ageSummary.fifoMatchedSkus, 1);
+  assert.ok(cloudCalls.length >= 1);
+  const firstDetail = cloudCalls.find((c) => c.url.endsWith('/v1/ledger/detail'));
+  assert.equal(firstDetail.url, 'https://ledger.samforo.icu/v1/ledger/detail');
+  const sentCtx = JSON.parse(Buffer.from(firstDetail.opts.headers['X-LX-Context'], 'base64url').toString('utf8'));
+  assert.equal(sentCtx.authToken, 'tok-v6');
+  assert.equal(sentCtx.uid, '157508');
+  assert.equal(sentCtx.companyId, '157508');
+  assert.equal(sentCtx.envKey, 'env-1');
+  assert.deepEqual(JSON.parse(firstDetail.opts.body).locations, ['CA']);
+  assert.equal(firstDetail.opts.credentials, 'omit');
+  assert.match(api.state.fbaAgeFetchMeta, /云端分类账/);
+
+  // open drawer -> summary must use cloud too (no extra browser permission attempt), and show daily flow
+  document.querySelector('[data-act="open-fifo-drawer"]').click();
+  await new Promise((r) => setTimeout(r, 120));
+  const fifo = api.state.fifoCache.get('1|M1');
+  assert.ok(fifo);
+  assert.equal(fifo.oldestDate, '2026-11-10');
+  assert.ok(fifo.recentEvents.length >= 2);
+  assert.ok(cloudCalls.some((c) => c.url.endsWith('/v1/ledger/summary')));
+  const drawerText = document.querySelector('.lxtd-drawer').textContent;
+  assert.match(drawerText, /FBA-CLOUD/);
+  assert.match(drawerText, /云端/);
+});
