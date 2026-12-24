@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.3.0
+// @version      0.3.1
 // @description  在领星「销售 → Listing」页面一键开展全量精铺测款与库存库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、可售/在途库存与 FBA 库龄分段，输出同龄 7/14 天破零率、店铺横向对比、四象限沉默款预警及库龄结构与超龄预警清单，并支持一键导出多 Sheet Excel 与 CSV（只读，范围以登录账号权限为准）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.3.0';
+  const SCRIPT_VERSION = '0.3.1';
   const LISTING_PAGE_SIZE = 200;
   const FBA_AGE_PAGE_SIZE = 2000;
   const AGE_CLEARANCE_LINE = 60;
@@ -1447,6 +1447,15 @@
   const BTN_ID = 'lx-test-diag-btn';
   const MODAL_ID = 'lx-test-diag-modal';
   const STYLE_ID = 'lx-test-diag-style';
+  const MAXIMIZED_STORAGE_KEY = 'lx_test_diag_maximized';
+
+  function readMaximizedPref() {
+    try { return window.localStorage && window.localStorage.getItem(MAXIMIZED_STORAGE_KEY) === '1'; } catch { return false; }
+  }
+
+  function saveMaximizedPref(val) {
+    try { if (window.localStorage) window.localStorage.setItem(MAXIMIZED_STORAGE_KEY, val ? '1' : '0'); } catch {}
+  }
 
   if (window.__lxTestDiag && typeof window.__lxTestDiag.teardown === 'function') {
     try { window.__lxTestDiag.teardown(); } catch {}
@@ -1454,6 +1463,7 @@
 
   const state = {
     modalOpen: false,
+    maximized: readMaximizedPref(),
     loading: false,
     cancelRequested: false,
     diagnosisSeq: 0,
@@ -2057,7 +2067,25 @@
         background: var(--lxtd-surface); border-radius: 14px; border: 1px solid #ccc8e6;
         box-shadow: 0 22px 74px #17163755;
         display: flex; flex-direction: column; overflow: hidden;
+        transition: width 140ms ease, height 140ms ease, border-radius 140ms ease;
       }
+      .lxtd-panel.is-maximized {
+        width: 100vw; height: 100vh; max-width: 100vw; max-height: 100vh;
+        border-radius: 0; border: none; box-shadow: none;
+      }
+      .lxtd-table-overview { max-height: 360px; }
+      .lxtd-table-details { max-height: 460px; }
+      .lxtd-table-age-stores { max-height: 256px; }
+      .lxtd-table-age-details { max-height: 420px; }
+      .lxtd-panel.is-maximized .lxtd-table-overview { max-height: none; }
+      .lxtd-panel.is-maximized .lxtd-table-details { max-height: calc(100vh - 330px); min-height: 460px; }
+      .lxtd-panel.is-maximized .lxtd-table-age-stores { max-height: 360px; }
+      .lxtd-panel.is-maximized .lxtd-table-age-details { max-height: calc(100vh - 330px); min-height: 440px; }
+      .lxtd-panel.is-maximized .lxtd-prod { max-width: 380px; }
+      .lxtd-panel.is-maximized .lxtd-prod-name { max-width: 320px; }
+      .lxtd-advice { font-size: 11px; color: var(--lxtd-copy); margin-top: 3px; max-width: 230px; line-height: 1.35; }
+      .lxtd-advice-age { max-width: 210px; }
+      .lxtd-panel.is-maximized .lxtd-advice { max-width: 360px; }
       .lxtd-header {
         padding: 14px 20px; background: linear-gradient(115deg, #161e40, #2d2458 64%, #40265f);
         color: #fff; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid #b6a0f34d;
@@ -2075,11 +2103,12 @@
         margin-left: auto; white-space: nowrap; font-size: 11px; padding: 3px 8px;
         border-radius: 4px; border: 1px solid #baa7ed50; color: #ded3f6; background: #b99ee513;
       }
-      .lxtd-close {
+      .lxtd-winbtn, .lxtd-close {
         background: #a99cdd0c; border: 1px solid #a8a0ce70; color: #f5f2ff; width: 30px; height: 30px;
         border-radius: 7px; font-size: 18px; cursor: pointer; line-height: 1;
+        display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
       }
-      .lxtd-close:hover { background: #a99cdd22; }
+      .lxtd-winbtn:hover, .lxtd-close:hover { background: #a99cdd22; }
       .lxtd-controls {
         padding: 10px 20px; background: #fff; border-bottom: 1px solid var(--lxtd-line);
         display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
@@ -2292,7 +2321,7 @@
           <span class="lxtd-card-title" style="margin:0;">各店铺横向测款对比（点击店铺行下钻明细）</span>
           <span class="lxtd-meta">同龄破零率 = 开售满 N 天样本中在 N 天内破零的比例，消除新旧店偏差</span>
         </div>
-        <div class="lxtd-table-wrap" style="border:none;border-radius:0;max-height:360px;">
+        <div class="lxtd-table-wrap lxtd-table-overview" style="border:none;border-radius:0;">
           <table class="lxtd-table">
             <thead>
               <tr>
@@ -2384,7 +2413,7 @@
         <td><div>${escHtml(r.seller_name)}</div><div class="lxtd-meta">${escHtml(r.country)}</div></td>
         <td>
           <span class="lxtd-badge" data-tone="${escHtml(tone)}">${escHtml(r.categoryLabel)}</span>
-          <div style="font-size:11px;color:var(--lxtd-copy);margin-top:3px;max-width:230px;line-height:1.35;">${escHtml(r.advice)}</div>
+          <div class="lxtd-advice">${escHtml(r.advice)}</div>
         </td>
         <td style="white-space:nowrap;">
           <div>开售：${escHtml(r.on_sale_date || '—')}</div>
@@ -2428,7 +2457,7 @@
         <button type="button" class="lxtd-btn" data-act="prev-page" ${state.page <= 1 ? 'disabled' : ''}>上一页</button>
         <button type="button" class="lxtd-btn" data-act="next-page" ${state.page >= totalPages ? 'disabled' : ''}>下一页</button>
       </div>
-      <div class="lxtd-table-wrap" style="max-height:460px;">
+      <div class="lxtd-table-wrap lxtd-table-details">
         <table class="lxtd-table">
           <thead>
             <tr>
@@ -2622,7 +2651,7 @@
         <td style="white-space:nowrap;"><div>${escHtml(r.seller_name)}</div><div class="lxtd-meta">${escHtml(r.country)}</div></td>
         <td>
           <span class="lxtd-badge" data-tone="${escHtml(riskMeta.tone)}">${escHtml(r.ageRiskLabel)}</span>
-          <div style="font-size:11px;color:var(--lxtd-copy);margin-top:3px;max-width:210px;line-height:1.35;">${escHtml(r.ageAdvice)}</div>
+          <div class="lxtd-advice lxtd-advice-age">${escHtml(r.ageAdvice)}</div>
         </td>
         <td title="${escHtml(bucketTip)}">
           <div class="lxtd-age-segs">
@@ -2688,7 +2717,7 @@
           <span class="lxtd-card-title" style="margin:0;">各店铺库龄横向对比（点击店铺行筛选下方明细）</span>
           <span class="lxtd-meta">按 91天+ / 61–90天 / 31–60天 件数优先排序；下月预估仓储费按各店原币汇总</span>
         </div>
-        <div class="lxtd-table-wrap" style="border:none;border-radius:0;max-height:256px;">
+        <div class="lxtd-table-wrap lxtd-table-age-stores" style="border:none;border-radius:0;">
           <table class="lxtd-table">
             <thead>
               <tr>
@@ -2722,7 +2751,7 @@
         <button type="button" class="lxtd-btn" data-act="age-prev-page" ${state.agePage <= 1 ? 'disabled' : ''}>上一页</button>
         <button type="button" class="lxtd-btn" data-act="age-next-page" ${state.agePage >= totalPages ? 'disabled' : ''}>下一页</button>
       </div>
-      <div class="lxtd-table-wrap" style="max-height:420px;">
+      <div class="lxtd-table-wrap lxtd-table-age-details">
         <table class="lxtd-table">
           <thead>
             <tr>
@@ -2796,8 +2825,12 @@
       </div>
     ` : '';
 
+    const maxIcon = state.maximized
+      ? '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="8.5" height="8.5" rx="1.2"/><path d="M5.5 5V3.7c0-.7.5-1.2 1.2-1.2h6.1c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H11"/></svg>'
+      : '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="1.4"/></svg>';
+
     overlay.innerHTML = `
-      <div class="lxtd-panel">
+      <div class="lxtd-panel${state.maximized ? ' is-maximized' : ''}">
         <div class="lxtd-header">
           <span class="lxtd-brand" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -2809,6 +2842,7 @@
             <div class="lxtd-sub">基于开售时间 × 首单时间 × 真实日均销量 × 广告库存 × FBA 库龄，输出同龄破零率、店铺对比、沉默款清单与库龄超龄预警（仅读取当前账号可见数据）</div>
           </div>
           <span class="lxtd-version">v${SCRIPT_VERSION} · 纯只读</span>
+          <button type="button" class="lxtd-winbtn" data-act="toggle-max" aria-pressed="${state.maximized}" title="${state.maximized ? '还原窗口' : '最大化窗口'}">${maxIcon}</button>
           <button type="button" class="lxtd-close" data-act="close" title="关闭 (ESC)">×</button>
         </div>
 
@@ -2884,6 +2918,11 @@
     if (!actEl) return;
     const act = actEl.getAttribute('data-act');
     if (act === 'close') closeModal();
+    else if (act === 'toggle-max') {
+      state.maximized = !state.maximized;
+      saveMaximizedPref(state.maximized);
+      renderModal();
+    }
     else if (act === 'run') runDiagnosis();
     else if (act === 'cancel') { state.cancelRequested = true; renderModal(); }
     else if (act === 'tab') {
