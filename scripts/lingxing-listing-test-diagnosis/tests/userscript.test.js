@@ -205,7 +205,8 @@ test('只读查询沿用页面筛选，切换范围和分页不完整时禁止�
   vm.getParams = () => null;
   const count = requests.length;
   await api.runDiagnosis();
-  assert.equal(requests.length, count);
+  // v0.6.1：每次重新诊断会强制重拉授权店铺（多一次 getCountrySeller），随后才因取不到页面筛选报错
+  assert.deepEqual(requests.slice(count), ['/api/seller/getCountrySeller']);
   assert.match(api.state.errorMsg, /页面筛选/);
 });
 
@@ -1124,4 +1125,59 @@ test('v0.6.0：浏览器分类账无权限时改走广州云端只读桥（带�
   const drawerText = document.querySelector('.lxtd-drawer').textContent;
   assert.match(drawerText, /FBA-CLOUD/);
   assert.match(drawerText, /云端/);
+});
+
+test('v0.6.1：重新诊断强制重拉授权店铺（店铺权限调整无需刷新整页）', async (t) => {
+  const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
+    url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const { document } = window;
+  let sellers = [{ sid: 1, name: 'Store-CA', country: '加拿大' }];
+  let sellerCalls = 0;
+  document.querySelector('#app').__vue__ = {
+    $options: { name: 'ScListing' },
+    getParams: () => ({ sids: '1' }),
+    $get: async (path) => {
+      if (path === '/api/seller/getCountrySeller') {
+        sellerCalls += 1;
+        return { sellers };
+      }
+      return {};
+    },
+    $gwPost: async (path, payload) => {
+      if (path === '/listing-api/api/product/showOnline') {
+        return { code: 1, data: { total: 1, list: [{
+          store_id: 1, seller_name: 'Store-CA', marketplace: '加拿大', msku: 'M1', asin: 'B0M1',
+          open_date: '2026-10-01', on_sale_time: '2026-10-05', status: 1,
+          fulfillment_channel_type: 'FBA', afn_fulfillable_quantity: 5,
+        }] } };
+      }
+      return { code: 1, data: { total: 0, list: [] } };
+    },
+    $post: async () => ({ code: 1, data: { total: 0, list: [] } }),
+  };
+  window.eval(fs.readFileSync(require.resolve('../lingxing-listing-test-diagnosis.user.js'), 'utf8'));
+  const api = window.__lxTestDiag;
+  t.after(() => { api.teardown(); window.close(); });
+  api.state.modalOpen = true;
+
+  await api.runDiagnosis();
+  assert.equal(sellerCalls, 1);
+  assert.equal(api.state.sellerList.length, 1);
+
+  // 领星里刚给这个子账号加了一家店（另一家店 sid=2）
+  sellers = [{ sid: 1, name: 'Store-CA', country: '加拿大' },
+             { sid: 2, name: 'Store-US', country: '美国' }];
+  await api.runDiagnosis();
+  assert.equal(sellerCalls, 2);
+  assert.equal(api.state.sellerList.length, 2);
+  assert.ok(api.state.sellerMap.has(2));
+
+  // 再次点击重新诊断，同样能拿到最新列表（并不仅是首测）
+  sellers = [{ sid: 2, name: 'Store-US', country: '美国' }];
+  await api.runDiagnosis();
+  assert.equal(sellerCalls, 3);
+  assert.equal(api.state.sellerList.length, 1);
+  assert.equal(api.state.sellerList[0].sid, 2);
 });

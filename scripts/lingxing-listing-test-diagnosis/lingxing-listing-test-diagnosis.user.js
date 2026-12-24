@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.6.0
+// @version      0.6.1
 // @description  在领星「销售 → Listing」页面一键开展全量精铺测款与 FIFO 库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、FBA 可售/在途库存与 FBA 入库/云端 OpenAPI 分类账/货件接收先进先出（FIFO）批次，直接按 FIFO 口径输出全店库龄分段、精确库龄天数与红线倒计时，并支持点击单品在右侧抽屉查看剩余批次、货件号及分类账进出流水，一键导出多 Sheet Excel 与 CSV（只读）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
@@ -18,7 +18,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.6.0';
+  const SCRIPT_VERSION = '0.6.1';
   const CLOUD_LEDGER_BASE = 'https://ledger.samforo.icu';
   const CLOUD_LEDGER_TIMEOUT_MS = 60000;
   const LISTING_PAGE_SIZE = 200;
@@ -2177,8 +2177,8 @@
     return null;
   }
 
-  async function ensureSellerList() {
-    if (state.sellerList.length > 0) return state.sellerMap;
+  async function ensureSellerList(force = false) {
+    if (!force && state.sellerList.length > 0) return state.sellerMap;
     const appVm = getAppVm();
     if (!appVm || typeof appVm.$get !== 'function') {
       throw new Error('未检测到领星 ERP 实例，请刷新页面后重试');
@@ -2720,7 +2720,9 @@
     renderModal();
 
     try {
-      await ensureSellerList();
+      // 每次「重新诊断」/重新打开弹窗都重拉授权店铺：领星子账号的店铺权限调整后
+      // 不需要刷新整个领星页面就能看到新店铺（避免沿用页面打开时的旧 sellerList）。
+      await ensureSellerList(true);
       const scVm = findScListingVm();
       let curParams = null;
       try {
