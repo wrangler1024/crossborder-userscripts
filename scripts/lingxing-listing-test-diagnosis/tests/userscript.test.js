@@ -600,4 +600,17 @@ test('库龄页签按需懒加载、支持勾选停售库存与分段筛选，�
   await new Promise((r) => setTimeout(r, 30));
   assert.match(api.state.fbaAgeError, /FBA库存明细/);
   assert.equal(api.state.summary.totalRows, 2);
+
+  // 6. Window maximize / restore toggles class, aria-pressed and persists preference
+  const panelBefore = document.querySelector('.lxtd-panel');
+  assert.equal(panelBefore.classList.contains('is-maximized'), false);
+  document.querySelector('[data-act="toggle-max"]').click();
+  assert.equal(api.state.maximized, true);
+  assert.equal(document.querySelector('.lxtd-panel').classList.contains('is-maximized'), true);
+  assert.equal(document.querySelector('[data-act="toggle-max"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(window.localStorage.getItem('lx_test_diag_maximized'), '1');
+  document.querySelector('[data-act="toggle-max"]').click();
+  assert.equal(api.state.maximized, false);
+  assert.equal(document.querySelector('.lxtd-panel').classList.contains('is-maximized'), false);
+  assert.equal(window.localStorage.getItem('lx_test_diag_maximized'), '0');
 });
