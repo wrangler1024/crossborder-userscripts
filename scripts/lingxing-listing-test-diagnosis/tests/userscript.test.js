@@ -637,3 +637,136 @@ test('库龄页签按需懒加载、支持勾选停售库存与分段筛选，�
   assert.equal(document.querySelector('.lxtd-panel').classList.contains('is-maximized'), false);
   assert.equal(window.localStorage.getItem('lx_test_diag_maximized'), '0');
 });
+
+test('方案1：老品首批已售罄且当前仅剩新分段时标「补货新批」，不截断误报60天', () => {
+  // Opened 2026-09-18 (86 days ago on 2026-12-12), but Amazon oldest bucket is 31-60 days -> Batch 1 sold out!
+  const listing = Core.diagnoseRow(Core.normalizeRow({
+    store_id: 1, seller_name: 'Store-CA', marketplace: '加拿大', msku: 'REPLEN-1', asin: 'B0REP1',
+    open_date: '2026-09-01', on_sale_time: '2026-09-18', first_order_time: '2026-09-20',
+    status: 1, fulfillment_channel_type: 'FBA', afn_fulfillable_quantity: 20, thirty_volume: 30, fourteen_volume: 14,
+  }), TODAY);
+  const fba = Core.normalizeFbaAgeRow({
+    sid: 1, seller_id: 'ASELLER1', seller_name: 'Store-CA', seller_sku: 'REPLEN-1',
+    afn_fulfillable_quantity: 20, inv_age_31_to_60_days: 20, inv_age_31_to_60_price: '400',
+  });
+  const row = Core.diagnoseInventoryAgeRow(listing, fba);
+  assert.equal(row.ageBasisSource, 'replenished_batch');
+  assert.equal(row.estCurrentAgeDays, null);
+  assert.equal(row.daysTo60, null);
+  assert.equal(row.seller_id, 'ASELLER1');
+  const csv = Core.buildInventoryAgeCsv([row], true);
+  assert.match(csv, /31–60 天\(补货新批\)/);
+});
+
+test('方案2：FIFO 先进先出批次反推正确扣减首批、处理分类账滞后与期初余额', () => {
+  // Batch 1: 2026-10-01 +20, Batch 2: 2026-11-10 +30, Batch 3: 2026-12-05 +40
+  // Outflows: 25 total -> exhausts Batch 1 (20) and takes 5 from Batch 2 (leaving 25 in Batch 2, 40 in Batch 3)
+  const records = [
+    { date: '2026-10-01', startingWarehouseBalance: 0, receipts: 20, customerShipments: 0, endingWareHouseBalance: 20 },
+    { date: '2026-10-20', startingWarehouseBalance: 20, receipts: 0, customerShipments: -18, endingWareHouseBalance: 2 },
+    { date: '2026-11-10', startingWarehouseBalance: 2, receipts: 30, customerShipments: -7, endingWareHouseBalance: 25 },
+    { date: '2026-12-05', startingWarehouseBalance: 25, receipts: 40, customerShipments: 0, endingWareHouseBalance: 65 },
+  ];
+  // Live age qty = 60 (5 units sold in last 2 days not yet posted to ledger -> FIFO takes 5 more from Batch 2)
+  const fifo = Core.computeFifoBatches(records, TODAY, 60);
+  assert.equal(fifo.batchCount, 2);
+  assert.equal(fifo.oldestDate, '2026-11-10');
+  assert.equal(fifo.oldestAgeDays, 33); // 2026-11-10 -> 2026-12-12 + 1 = 33
+  assert.equal(fifo.daysTo60, 27);
+  assert.equal(fifo.reconciledLagQty, 5);
+  assert.equal(fifo.lots[0].remQty, 20);
+  assert.equal(fifo.lots[1].date, '2026-12-05');
+  assert.equal(fifo.lots[1].remQty, 40);
+  assert.equal(Core.formatFifoBatchSummary(fifo), '2026-11-10:20件(33天) | 2026-12-05:40件(8天)');
+
+  // Pre-window opening stock preserved as isOpening
+  const openingFifo = Core.computeFifoBatches([
+    { date: '2026-10-01', startingWarehouseBalance: 10, receipts: 0, customerShipments: -4, endingWareHouseBalance: 6 },
+  ], TODAY, 6);
+  assert.equal(openingFifo.oldestIsOpening, true);
+  assert.equal(openingFifo.lots[0].remQty, 6);
+});
+
+test('方案2：单品行点击「查FIFO」按需拉取分类账更新页面并写入导出，失败不破坏表格', async (t) => {
+  const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
+    url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const ledgerCalls = [];
+  let failLedger = false;
+
+  document.querySelector('#app').__vue__ = {
+    $options: { name: 'ScListing' },
+    getParams: () => ({ sids: '1' }),
+    $get: async () => ({ sellers: [{ sid: 1, name: 'Store1-CA-测试', country: '加拿大' }] }),
+    $gwPost: async (path, payload) => {
+      if (path === '/cost/center/ods/summary/query') {
+        ledgerCalls.push(payload);
+        if (failLedger) return { code: 0, msg: '无权限' };
+        const recs = payload.startDate <= '2026-11-10' && payload.endDate >= '2026-11-10'
+          ? [{ date: '2026-11-10', startingWarehouseBalance: 0, receipts: 30, customerShipments: -5, endingWareHouseBalance: 25 }]
+          : [];
+        return { code: 1, data: { total: recs.length, records: recs } };
+      }
+      return {
+        code: 1,
+        data: {
+          total: 1,
+          list: [{
+            store_id: 1, seller_name: 'Store1-CA-测试', marketplace: '加拿大', msku: 'M-FIFO', asin: 'B0FIFO',
+            open_date: '2026-08-01', on_sale_time: '2026-08-15', status: 1, fulfillment_channel_type: 'FBA',
+            afn_fulfillable_quantity: 25, thirty_volume: 15, fourteen_volume: 7,
+          }],
+        },
+      };
+    },
+    $post: async () => ({
+      code: 1,
+      data: {
+        total: 1,
+        list: [{
+          sid: 1, seller_id: 'ASELLERCA', seller_name: 'Store1-CA-测试', seller_sku: 'M-FIFO', asin: 'B0FIFO',
+          afn_fulfillable_quantity: 25, inv_age_31_to_60_days: 25, inv_age_31_to_60_price: '500',
+        }],
+      },
+    }),
+  };
+
+  window.eval(fs.readFileSync(require.resolve('../lingxing-listing-test-diagnosis.user.js'), 'utf8'));
+  const api = window.__lxTestDiag;
+  t.after(() => { api.teardown(); window.close(); });
+  api.state.modalOpen = true;
+  await api.runDiagnosis();
+  document.querySelector('[data-act="tab"][data-val="inventory_age"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Before clicking 查FIFO: 0 ledger calls, shows 补货新批 badge
+  assert.equal(ledgerCalls.length, 0);
+  assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /补货新批/);
+
+  // Click 查FIFO button
+  document.querySelector('[data-act="query-fifo"]').click();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(ledgerCalls.length >= 1);
+  assert.deepEqual([...ledgerCalls[0].sellerIds], ['ASELLERCA']);
+  assert.deepEqual([...ledgerCalls[0].locations], ['CA']);
+  assert.deepEqual([...ledgerCalls[0].mskus], ['M-FIFO']);
+  const fifo = api.state.fifoCache.get('1|M-FIFO');
+  assert.equal(fifo.oldestDate, '2026-11-10');
+  assert.equal(fifo.lots[0].remQty, 25);
+  assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /FIFO/);
+  assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /入库 11-10\(25\)/);
+
+  // Export includes FIFO batch detail
+  const csv = api.core.buildInventoryAgeCsv(api.getFilteredAgeRows(), true, api.state.fifoCache);
+  assert.match(csv, /FIFO剩余批次明细/);
+  assert.match(csv, /2026-11-10:25件/);
+
+  // Refresh failure shows inline error without breaking table
+  failLedger = true;
+  api.state.fifoCache.clear();
+  await api.querySingleSkuFifo('1|M-FIFO', true);
+  assert.match(api.state.fifoErrorMap.get('1|M-FIFO'), /分类账/);
+  assert.equal(api.state.ageRows.length, 1);
+});
