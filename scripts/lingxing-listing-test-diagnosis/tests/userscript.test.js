@@ -760,7 +760,7 @@ test('方案2：单品行点击「查FIFO」按需拉取分类账更新页面并
   assert.equal(fifo.recentEvents.length, 1);
   assert.match(document.querySelector('.lxtd-drawer').textContent, /当前剩余 FIFO 批次明细/);
   assert.match(document.querySelector('.lxtd-drawer').textContent, /2026-11-10/);
-  assert.match(document.querySelector('.lxtd-drawer').textContent, /FBA 库存分类账进出流水/);
+  assert.match(document.querySelector('.lxtd-drawer').textContent, /FBA 库存分类账每日进出流水/);
   assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /FIFO/);
   assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /入库 11-10\(25\)/);
 
@@ -790,4 +790,117 @@ test('方案2：单品行点击「查FIFO」按需拉取分类账更新页面并
   await api.querySingleSkuFifo('1|M-FIFO', true);
   assert.match(api.state.fifoErrorMap.get('1|M-FIFO'), /分类账/);
   assert.equal(api.state.ageRows.length, 1);
+});
+
+test('v0.5.0：全量入库 Reverse-FIFO 直接驱动首页库龄分段/天数/货值，且多站点严格隔离', async (t) => {
+  // Pure Reverse-FIFO test: 3 receipts (10-01 +20, 11-05 +30 with -2 reversal on same ref, 12-05 +15)
+  // Live qty = 35 -> takes 15 from 12-05 (8 days -> 0-30 bucket) and 20 from 11-05 (38 days -> 31-60 bucket)!
+  const idx = Core.indexReceiptEvents([
+    { sellerId: 'S1', location: 'CA', msku: 'MULTI', date: '2026-10-01', quantity: 20, referenceId: 'FBA1', fulfillmentCenter: 'YYZ1' },
+    { sellerId: 'S1', location: 'CA', msku: 'MULTI', date: '2026-11-05', quantity: 30, referenceId: 'FBA2', fulfillmentCenter: 'YOW3' },
+    { sellerId: 'S1', location: 'CA', msku: 'MULTI', date: '2026-11-06', quantity: -2, referenceId: 'FBA2', fulfillmentCenter: 'YOW3' },
+    { sellerId: 'S1', location: 'CA', msku: 'MULTI', date: '2026-12-05', quantity: 15, referenceId: 'FBA3', fulfillmentCenter: 'YVR2' },
+    // Same sellerId + msku in US must NOT bleed into CA!
+    { sellerId: 'S1', location: 'US', msku: 'MULTI', date: '2026-08-01', quantity: 99, referenceId: 'FBAUS', fulfillmentCenter: 'ONT8' },
+  ]);
+  const caEvents = Core.lookupReceiptEvents(idx, 'S1', '加拿大', 'MULTI');
+  assert.equal(caEvents.length, 4);
+  const rf = Core.computeFifoFromReceipts(caEvents, 35, TODAY, '2026-01-01');
+  assert.equal(rf.batchCount, 2);
+  assert.equal(rf.oldestDate, '2026-11-05');
+  assert.equal(rf.oldestAgeDays, 38);
+  assert.equal(rf.daysTo60, 22);
+  assert.equal(rf.buckets.b0_30, 15);
+  assert.equal(rf.buckets.b31_60, 20);
+  assert.equal(rf.buckets.b61_90, 0);
+  assert.equal(rf.lots[0].ref, 'FBA2');
+  assert.equal(rf.lots[1].ref, 'FBA3');
+
+  // Verify buildInventoryAgeAnalysis uses FIFO buckets directly & preserves amzBuckets for comparison
+  const listing = Core.diagnoseRow(Core.normalizeRow({
+    store_id: 1, seller_name: 'Store-CA', marketplace: '加拿大', msku: 'MULTI', asin: 'B0MULTI',
+    open_date: '2026-09-15', on_sale_time: '2026-10-01', first_order_time: '2026-10-03',
+    status: 1, fulfillment_channel_type: 'FBA', afn_fulfillable_quantity: 35, thirty_volume: 15, fourteen_volume: 7,
+  }), TODAY);
+  const fbaMap = Core.indexFbaAgeRows([{
+    sid: 1, seller_id: 'S1', seller_name: 'Store-CA', seller_sku: 'MULTI', asin: 'B0MULTI',
+    afn_fulfillable_quantity: 35, inv_age_0_to_30_days: 10, inv_age_31_to_60_days: 25,
+    inv_age_0_to_30_price: '100', inv_age_31_to_60_price: '250', // unit cost = 10 CNY
+  }], new Map([[1, { sid: 1, name: 'Store-CA', country: '加拿大' }]]));
+
+  const analysis = Core.buildInventoryAgeAnalysis([listing], fbaMap, { receiptIndex: idx, today: TODAY, windowStartDate: '2026-01-01' });
+  const r = analysis.rows[0];
+  assert.equal(r.ageBasisSource, 'fifo_receipts');
+  assert.equal(r.b0_30, 15);
+  assert.equal(r.b31_60, 20);
+  assert.equal(r.cost0_30, 150);
+  assert.equal(r.cost31_60, 200);
+  assert.equal(r.amzBuckets.b0_30, 10);
+  assert.equal(r.amzBuckets.b31_60, 25);
+  assert.equal(analysis.summary.fifoMatchedSkus, 1);
+  assert.equal(analysis.summary.qty0_30, 15);
+  assert.equal(analysis.summary.qty31_60, 20);
+
+  // JSDOM end-to-end: Tab 3 fetches detail/query receipts automatically -> homepage shows FIFO directly -> clicking 明细 opens drawer instantly
+  const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
+    url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const detailCalls = [];
+  document.querySelector('#app').__vue__ = {
+    $options: { name: 'ScListing' },
+    getParams: () => ({ sids: '1' }),
+    $get: async () => ({ sellers: [{ sid: 1, name: 'Store-CA', country: '加拿大' }] }),
+    $gwPost: async (path, payload) => {
+      if (path === '/cost/center/ods/detail/query') {
+        detailCalls.push(payload);
+        const recs = detailCalls.length === 1
+          ? [{ sellerId: 'S1', location: 'CA', msku: 'MULTI', date: '2026-11-10', quantity: 30, referenceId: 'FBA999', fulfillmentCenter: 'YOW3' }]
+          : [];
+        return { code: 1, data: { total: recs.length, records: recs } };
+      }
+      if (path === '/cost/center/ods/summary/query') {
+        return { code: 1, data: { total: 0, records: [] } };
+      }
+      return {
+        code: 1,
+        data: {
+          total: 1,
+          list: [{
+            store_id: 1, seller_name: 'Store-CA', marketplace: '加拿大', msku: 'MULTI', asin: 'B0MULTI',
+            open_date: '2026-09-01', on_sale_time: '2026-09-15', status: 1, fulfillment_channel_type: 'FBA',
+            afn_fulfillable_quantity: 20, thirty_volume: 10, fourteen_volume: 5,
+          }],
+        },
+      };
+    },
+    $post: async () => ({
+      code: 1,
+      data: {
+        total: 1,
+        list: [{
+          sid: 1, seller_id: 'S1', seller_name: 'Store-CA', seller_sku: 'MULTI', asin: 'B0MULTI',
+          afn_fulfillable_quantity: 20, inv_age_31_to_60_days: 20, inv_age_31_to_60_price: '400',
+        }],
+      },
+    }),
+  };
+  window.eval(fs.readFileSync(require.resolve('../lingxing-listing-test-diagnosis.user.js'), 'utf8'));
+  const api = window.__lxTestDiag;
+  t.after(() => { api.teardown(); window.close(); });
+  api.state.modalOpen = true;
+  await api.runDiagnosis();
+  document.querySelector('[data-act="tab"][data-val="inventory_age"]').click();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(detailCalls.length >= 1);
+  assert.deepEqual([...detailCalls[0].eventTypes], ['04']);
+  assert.equal(api.state.ageSummary.fifoMatchedSkus, 1);
+  assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /FIFO/);
+  assert.match(document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent, /入库 11-10\(20\)/);
+  document.querySelector('[data-act="open-fifo-drawer"]').click();
+  assert.ok(document.querySelector('.lxtd-drawer'));
+  assert.match(document.querySelector('.lxtd-drawer').textContent, /FBA999/);
+  assert.match(document.querySelector('.lxtd-drawer').textContent, /FIFO 精确分段 vs 亚马逊原始分段核对/);
+  await new Promise((r) => setTimeout(r, 30));
 });
