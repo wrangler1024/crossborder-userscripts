@@ -422,9 +422,13 @@ test('库龄风险 7 级分类与预计售罄库龄遵循 60/90 天业务红线'
   assert.equal(r61.ageRisk, 'danger_61_90');
   assert.match(r61.ageAdvice, /60 天清货启动线/);
 
-  // 3. 31-60 zero-sales stalled
+  // 3. 31-60 zero-sales stalled (2026-11-05 -> 2026-12-12 = 38 days, 22 days left to 60d line)
   const r31Stall = Core.diagnoseInventoryAgeRow(mkListing('A31S', '2026-11-05', 0, 15, ''), mkFba('A31S', { inv_age_31_to_60_days: 15, inv_age_31_to_60_price: '300' }));
   assert.equal(r31Stall.ageRisk, 'warn_31_60_stalled');
+  assert.equal(r31Stall.estCurrentAgeDays, 38);
+  assert.equal(r31Stall.ageBasisSource, 'on_sale_date');
+  assert.equal(r31Stall.daysTo60, 22);
+  assert.equal(r31Stall.daysTo90, 52);
   assert.equal(r31Stall.selloutStalled, true);
   assert.equal(r31Stall.willExceed90, true);
 
@@ -589,17 +593,25 @@ test('库龄页签按需懒加载、支持勾选停售库存与分段筛选，�
   assert.equal(api.state.ageSummary.activeCount, 3);
   assert.equal(api.state.ageSummary.qty91Plus, 4);
 
-  // 4. Drill into 91+ bucket bar & verify side-by-side DOS labels and tooltips
+  // 4. Drill into 91+ bucket bar & verify side-by-side DOS labels, age basis date, 60d countdown, sort and tooltips
   const ageTableText = document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent;
   assert.match(ageTableText, /可售天数/);
   assert.match(ageTableText, /历史DOS/);
+  assert.match(ageTableText, /首可售 11-01/);
   const dosTips = [...document.querySelectorAll('#lxtd-age-detail-anchor ~ .lxtd-table-wrap .lxtd-tip')].map((el) => el.getAttribute('title') || '');
   assert.ok(dosTips.some((t) => t.includes('当前FBA可售 ÷ 真实日均销量')));
   assert.ok(dosTips.some((t) => t.includes('亚马逊历史供货天数')));
   assert.ok(dosTips.some((t) => t.includes('亚马逊FBA售罄率')));
   const ageCsv = api.core.buildInventoryAgeCsv(api.getFilteredAgeRows(), api.state.ageSummary.hasCostData);
+  assert.match(ageCsv, /首次可售日期/);
+  assert.match(ageCsv, /距60天清货线\(天\)/);
   assert.match(ageCsv, /可售天数/);
   assert.match(ageCsv, /历史供货天数\(DOS\)/);
+
+  const sortSel = document.querySelector('[data-field="ageSortBy"]');
+  sortSel.value = 'age_days_desc';
+  sortSel.dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.equal(api.getFilteredAgeRows()[0].msku, 'M-STRAND');
 
   document.querySelector('[data-act="set-age-risk"][data-val="bucket:b91_180"]').click();
   assert.equal(api.getFilteredAgeRows().length, 1);
