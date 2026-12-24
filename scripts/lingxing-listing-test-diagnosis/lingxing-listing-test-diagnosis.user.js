@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.4.0
-// @description  在领星「销售 → Listing」页面一键开展全量精铺测款与库存库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、可售/在途库存与 FBA 库龄分段，输出同龄 7/14 天破零率、店铺横向对比、四象限沉默款预警及库龄结构与超龄预警清单，支持单品按需点查精确 FIFO 入库批次，并支持一键导出多 Sheet Excel 与 CSV（只读，范围以登录账号权限为准）。
+// @version      0.4.1
+// @description  在领星「销售 → Listing」页面一键开展全量精铺测款与库存库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、可售/在途库存与 FBA 库龄分段，输出同龄 7/14 天破零率、店铺横向对比、四象限沉默款预警及库龄结构与超龄预警清单，支持单品按需点查抽屉式 FIFO 批次明细，并支持一键导出多 Sheet Excel 与 CSV（只读，范围以登录账号权限为准）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
 // @run-at       document-idle
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.4.0';
+  const SCRIPT_VERSION = '0.4.1';
   const LISTING_PAGE_SIZE = 200;
   const FBA_AGE_PAGE_SIZE = 2000;
   const AGE_CLEARANCE_LINE = 60;
@@ -219,6 +219,8 @@
       const disposed = Math.max(0, -Number(r.disposed || 0));
       g.receipts += receipts;
       g.posAdj += returns + found + Math.max(0, other) + Math.max(0, unknown);
+      g.custShip = (g.custShip || 0) + custShip;
+      g.otherOut = (g.otherOut || 0) + vendorRet + lost + damaged + disposed + Math.max(0, -other) + Math.max(0, -unknown);
       g.outflow += custShip + vendorRet + lost + damaged + disposed + Math.max(0, -other) + Math.max(0, -unknown);
     }
 
@@ -235,10 +237,12 @@
         daysTo90: null,
         totalReceipts: 0,
         totalOutflows: 0,
+        windowStartDate: '',
         latestLedgerDate: '',
         latestEndBal: 0,
         ledgerRemaining: 0,
         reconciledLagQty: 0,
+        recentEvents: [],
       };
     }
 
@@ -300,6 +304,19 @@
 
     const oldestLot = enrichedLots[0] || null;
     const latestDay = days[days.length - 1];
+    const recentEvents = days
+      .filter((d) => d.receipts > 0 || d.posAdj > 0 || d.outflow > 0)
+      .reverse()
+      .slice(0, 30)
+      .map((d) => ({
+        date: d.date,
+        startBal: d.startBal,
+        receipts: d.receipts,
+        custShip: d.custShip || 0,
+        posAdj: d.posAdj,
+        otherOut: d.otherOut || 0,
+        endBal: d.endBal,
+      }));
     return {
       lots: enrichedLots,
       batchCount: enrichedLots.length,
@@ -311,10 +328,12 @@
       daysTo90: oldestLot ? oldestLot.daysTo90 : null,
       totalReceipts,
       totalOutflows,
+      windowStartDate: days[0].date,
       latestLedgerDate: latestDay.date,
       latestEndBal: latestDay.endBal,
       ledgerRemaining,
       reconciledLagQty,
+      recentEvents,
     };
   }
 
@@ -1731,6 +1750,8 @@
     fifoCache: new Map(), // key `${sid}|${msku}` -> fifoResult
     fifoLoadingKeys: new Set(),
     fifoErrorMap: new Map(),
+    fifoDrawerKey: '',
+    lastRenderedTab: 'overview',
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2034,6 +2055,7 @@
     state.fifoCache = new Map();
     state.fifoLoadingKeys = new Set();
     state.fifoErrorMap = new Map();
+    state.fifoDrawerKey = '';
   }
 
   async function querySingleSkuFifo(key, force = false) {
@@ -2369,11 +2391,44 @@
         color: var(--lxtd-ink); accent-color: #7358d5;
       }
       .lxtd-panel {
+        position: relative;
         width: min(1380px, 95vw); height: min(880px, 92vh);
         background: var(--lxtd-surface); border-radius: 14px; border: 1px solid #ccc8e6;
         box-shadow: 0 22px 74px #17163755;
         display: flex; flex-direction: column; overflow: hidden;
         transition: width 140ms ease, height 140ms ease, border-radius 140ms ease;
+      }
+      .lxtd-drawer-backdrop {
+        position: absolute; inset: 0; z-index: 30;
+        background: rgba(23, 22, 44, 0.34);
+        display: flex; justify-content: flex-end;
+      }
+      .lxtd-drawer {
+        width: min(640px, 92%); height: 100%;
+        background: var(--lxtd-surface); border-left: 1px solid #c9c3e5;
+        box-shadow: -12px 0 36px rgba(23, 22, 55, 0.24);
+        display: flex; flex-direction: column; overflow: hidden;
+      }
+      .lxtd-drawer-header {
+        padding: 13px 16px; background: linear-gradient(115deg, #1b2248, #30265c 66%, #452968);
+        color: #fff; display: flex; align-items: flex-start; gap: 10px;
+        border-bottom: 1px solid #b6a0f34d;
+      }
+      .lxtd-drawer-header img {
+        width: 42px; height: 42px; object-fit: cover; border-radius: 6px;
+        border: 1px solid rgba(255,255,255,0.22); flex-shrink: 0; background: #fff;
+      }
+      .lxtd-drawer-body {
+        flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
+      }
+      .lxtd-drawer-kpis {
+        display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+      }
+      .lxtd-drawer-kpis .lxtd-kpi { padding: 9px 11px; }
+      .lxtd-drawer-kpis .lxtd-kpi-val { font-size: 17px; }
+      .lxtd-drawer-footer {
+        padding: 9px 16px; background: #fff; border-top: 1px solid var(--lxtd-line);
+        display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--lxtd-muted);
       }
       .lxtd-panel.is-maximized {
         width: 100vw; height: 100vh; max-width: 100vw; max-height: 100vh;
@@ -2985,12 +3040,12 @@
         const shortLots = fifo.lots.slice(0, 2).map((l) => `${l.isOpening ? '≤' : ''}${l.date.slice(5)}(${l.remQty})`).join(' + ')
           + (fifo.lots.length > 2 ? ` +${fifo.lots.length - 2}批` : '');
         agePrimaryHtml = `<span class="lxtd-fifo-tag">FIFO</span><span class="lxtd-tip" title="${escHtml(fifoTip)}"><b>${escHtml(fDaysTxt)}</b></span>${fDeadline}`
-          + `<button type="button" class="lxtd-fifo-btn" data-act="query-fifo-refresh" data-key="${escHtml(rowKey)}" title="重新拉取该单品 FBA 分类账 FIFO 批次">↻</button>`;
+          + `<button type="button" class="lxtd-fifo-btn" data-act="open-fifo-drawer" data-key="${escHtml(rowKey)}" title="打开右侧抽屉查看该单品完整 FIFO 剩余批次与分类账流水">明细</button>`;
         ageSubPrefix = `入库 ${shortLots}`;
       } else if (fifo && fifo.oldestAgeDays == null) {
         const emptyTip = `已查 FBA 分类账（截至 ${fifo.latestLedgerDate || '无记录'}），未查到在库剩余批次`;
         agePrimaryHtml = `<span class="lxtd-tip" title="${escHtml(emptyTip)}"><b>${escHtml(r.oldestBucketLabel)}</b></span>`
-          + `<button type="button" class="lxtd-fifo-btn" data-act="query-fifo-refresh" data-key="${escHtml(rowKey)}">重试FIFO</button>`;
+          + `<button type="button" class="lxtd-fifo-btn" data-act="open-fifo-drawer" data-key="${escHtml(rowKey)}">FIFO明细</button>`;
         ageSubPrefix = '分类账无剩余批';
       } else {
         const isReplenished = r.ageBasisSource === 'replenished_batch';
@@ -3181,6 +3236,188 @@
     `;
   }
 
+  function renderFifoDrawer() {
+    if (!state.fifoDrawerKey) return '';
+    const key = state.fifoDrawerKey;
+    const row = state.ageRows.find((r) => `${r.sid}|${r.msku}` === key);
+    if (!row) return '';
+    const fifo = state.fifoCache.get(key);
+    const isLoading = state.fifoLoadingKeys.has(key);
+    const err = state.fifoErrorMap.get(key);
+    const showCost = Boolean(state.ageSummary && state.ageSummary.hasCostData);
+    const asinLink = row.asin_url
+      ? `<a href="${escHtml(row.asin_url)}" target="_blank" rel="noopener" style="color:#d8d1ff;">${escHtml(row.asin)}</a>`
+      : escHtml(row.asin);
+
+    let bodyHtml = '';
+    if (isLoading) {
+      bodyHtml = `
+        <div class="lxtd-banner-load" style="margin:0;">
+          <span>正在读取 <b>${escHtml(row.msku)}</b> 的领星 FBA 库存分类账并按 FIFO 反推剩余批次…</span>
+        </div>
+      `;
+    } else if (err) {
+      bodyHtml = `
+        <div class="lxtd-banner-err" style="margin:0;display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <span>${escHtml(err)}</span>
+          <button type="button" class="lxtd-btn" data-act="query-fifo-refresh" data-key="${escHtml(key)}">重试</button>
+        </div>
+      `;
+    } else if (fifo) {
+      const oldestTxt = fifo.oldestAgeDays != null ? `${fifo.oldestIsOpening ? '≥' : ''}${fifo.oldestAgeDays} 天` : '无剩余批';
+      let deadlineVal = '—';
+      let deadlineSub = '暂无在库批次';
+      let deadlineCls = '';
+      if (fifo.oldestAgeDays != null) {
+        if (fifo.oldestAgeDays > AGE_FINANCIAL_LINE) {
+          deadlineVal = '已超 90 天红线';
+          deadlineSub = `超出财务扣毛利线 ${fifo.oldestAgeDays - AGE_FINANCIAL_LINE} 天`;
+          deadlineCls = ' lxtd-kpi-danger';
+        } else if (fifo.daysTo60 <= 0) {
+          deadlineVal = `距 90 天剩 ${fifo.daysTo90} 天`;
+          deadlineSub = `已过 60 天清货线 ${Math.abs(fifo.daysTo60)} 天`;
+          deadlineCls = ' lxtd-kpi-danger';
+        } else if (fifo.daysTo60 <= 10) {
+          deadlineVal = `距 60 天剩 ${fifo.daysTo60} 天`;
+          deadlineSub = `距 90 天财务红线剩 ${fifo.daysTo90} 天`;
+          deadlineCls = ' lxtd-kpi-alert';
+        } else {
+          deadlineVal = `距 60 天剩 ${fifo.daysTo60} 天`;
+          deadlineSub = `距 90 天财务红线剩 ${fifo.daysTo90} 天`;
+        }
+      }
+      const totalFifoQty = fifo.lots.reduce((s, l) => s + l.remQty, 0);
+      const lagNote = fifo.reconciledLagQty > 0 ? `（含扣减近期滞后出库 ${fifo.reconciledLagQty} 件）` : '';
+
+      const lotRowsHtml = fifo.lots.map((l, idx) => {
+        let tone = 'age_fresh';
+        let label = '0–30天安全';
+        if (l.ageDays > AGE_FINANCIAL_LINE) { tone = 'age_over90'; label = '已超90天'; }
+        else if (l.ageDays > AGE_CLEARANCE_LINE) { tone = 'age_danger'; label = '61–90天清货'; }
+        else if (l.daysTo60 <= 10) { tone = 'age_warn_stalled'; label = '临近60天线'; }
+        else if (l.ageDays >= 31) { tone = 'age_watch'; label = '31–60天关注'; }
+        return `<tr>
+          <td><b>${l.isOpening ? '≤' : ''}${escHtml(l.date)}</b>${idx === 0 ? ' <span class="lxtd-fifo-tag">最老</span>' : ''}${l.isOpening ? ' <span class="lxtd-meta">(期初)</span>' : ''}</td>
+          <td class="lxtd-num">${l.origQty}</td>
+          <td class="lxtd-num"><b>${l.remQty}</b></td>
+          <td class="lxtd-num"><b>${l.isOpening ? '≥' : ''}${l.ageDays} 天</b></td>
+          <td class="lxtd-num" style="color:${l.daysTo60 <= 0 ? 'var(--lxtd-red)' : (l.daysTo60 <= 10 ? 'var(--lxtd-orange)' : 'var(--lxtd-ink)')};">${l.daysTo60 <= 0 ? `已过${Math.abs(l.daysTo60)}天` : `剩${l.daysTo60}天`}</td>
+          <td class="lxtd-num" style="color:${l.daysTo90 <= 0 ? 'var(--lxtd-red)' : 'var(--lxtd-ink)'};">${l.daysTo90 <= 0 ? `已超${Math.abs(l.daysTo90)}天` : `剩${l.daysTo90}天`}</td>
+          <td><span class="lxtd-badge" data-tone="${tone}">${label}</span></td>
+        </tr>`;
+      }).join('');
+
+      const eventRowsHtml = (fifo.recentEvents || []).map((ev) => `<tr>
+        <td style="white-space:nowrap;">${escHtml(ev.date)}</td>
+        <td class="lxtd-num">${ev.startBal}</td>
+        <td class="lxtd-num" style="color:${ev.receipts > 0 ? 'var(--lxtd-green)' : 'var(--lxtd-muted)'};font-weight:${ev.receipts > 0 ? '600' : '400'};">${ev.receipts > 0 ? `+${ev.receipts}` : '0'}</td>
+        <td class="lxtd-num" style="color:${ev.custShip > 0 ? 'var(--lxtd-ink)' : 'var(--lxtd-muted)'};">${ev.custShip > 0 ? `-${ev.custShip}` : '0'}</td>
+        <td class="lxtd-num" style="color:${ev.posAdj > 0 ? 'var(--lxtd-primary)' : 'var(--lxtd-muted)'};">${ev.posAdj > 0 ? `+${ev.posAdj}` : '0'}</td>
+        <td class="lxtd-num" style="color:${ev.otherOut > 0 ? 'var(--lxtd-orange)' : 'var(--lxtd-muted)'};">${ev.otherOut > 0 ? `-${ev.otherOut}` : '0'}</td>
+        <td class="lxtd-num"><b>${ev.endBal}</b></td>
+      </tr>`).join('');
+
+      bodyHtml = `
+        <div class="lxtd-drawer-kpis">
+          <div class="lxtd-kpi">
+            <div class="lxtd-kpi-label">最老批次 FIFO 库龄</div>
+            <div class="lxtd-kpi-val" style="color:var(--lxtd-primary);">${escHtml(oldestTxt)}</div>
+            <div class="lxtd-kpi-sub">${fifo.oldestDate ? `最老入库日：${fifo.oldestIsOpening ? '≤' : ''}${escHtml(fifo.oldestDate)}` : '分类账暂无在库批次'}</div>
+          </div>
+          <div class="lxtd-kpi${deadlineCls}">
+            <div class="lxtd-kpi-label">60 / 90 天红线倒计时</div>
+            <div class="lxtd-kpi-val">${escHtml(deadlineVal)}</div>
+            <div class="lxtd-kpi-sub">${escHtml(deadlineSub)}</div>
+          </div>
+          <div class="lxtd-kpi">
+            <div class="lxtd-kpi-label">当前 FIFO 剩余批次</div>
+            <div class="lxtd-kpi-val">${fifo.batchCount} 批 <span style="font-size:12px;font-weight:500;">/ ${totalFifoQty} 件</span></div>
+            <div class="lxtd-kpi-sub">亚马逊库龄合计 ${row.ageTotalQty} 件 · FBA可售 ${row.sellable} 件</div>
+          </div>
+          <div class="lxtd-kpi">
+            <div class="lxtd-kpi-label">查询区间累计入库 / 出库</div>
+            <div class="lxtd-kpi-val">+${fifo.totalReceipts} <span style="font-size:13px;color:var(--lxtd-muted);">/</span> -${fifo.totalOutflows}</div>
+            <div class="lxtd-kpi-sub">分类账 ${escHtml(fifo.windowStartDate || '—')} ~ ${escHtml(fifo.latestLedgerDate || '—')}${escHtml(lagNote)}</div>
+          </div>
+        </div>
+
+        <div class="lxtd-card" style="padding:0;overflow:hidden;">
+          <div style="padding:9px 12px;border-bottom:1px solid var(--lxtd-line);display:flex;justify-content:space-between;align-items:center;">
+            <span class="lxtd-card-title" style="margin:0;">当前剩余 FIFO 批次明细（最老在前）</span>
+            <span class="lxtd-meta">按先进先出逐日扣减历史出库</span>
+          </div>
+          <div class="lxtd-table-wrap" style="border:none;border-radius:0;max-height:220px;">
+            <table class="lxtd-table">
+              <thead>
+                <tr>
+                  <th>入库日期</th><th class="lxtd-num">原批入库</th><th class="lxtd-num">FIFO剩余</th>
+                  <th class="lxtd-num">已存放</th><th class="lxtd-num">距60天线</th><th class="lxtd-num">距90天线</th><th>状态</th>
+                </tr>
+              </thead>
+              <tbody>${lotRowsHtml || '<tr><td colspan="7" style="text-align:center;color:var(--lxtd-muted);padding:16px;">分类账在当前窗口内未查到剩余在库批次</td></tr>'}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="lxtd-card" style="padding:10px 12px;">
+          <div class="lxtd-card-title" style="margin-bottom:8px;">亚马逊库龄分段与测款指标核对</div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:12px;margin-bottom:6px;">
+            <div class="lxtd-age-segs">
+              <span class="lxtd-age-seg${row.b0_30 > 0 ? ' has-val' : ''}">0-30天: ${row.b0_30}</span>
+              <span class="lxtd-age-seg seg-watch${row.b31_60 > 0 ? ' has-val' : ''}">31-60天: ${row.b31_60}</span>
+              <span class="lxtd-age-seg seg-danger${row.b61_90 > 0 ? ' has-val' : ''}">61-90天: ${row.b61_90}</span>
+              <span class="lxtd-age-seg seg-over90${row.age91PlusQty > 0 ? ' has-val' : ''}">91天+: ${row.age91PlusQty}</span>
+            </div>
+            <span class="lxtd-meta">库龄货值：<b>${showCost ? fmtRmbExact(row.ageTotalCost) : '—'}</b></span>
+          </div>
+          <div class="lxtd-meta" style="line-height:1.7;">
+            开售日期：<b>${escHtml(row.on_sale_date || '—')}</b> ｜ 真实日均：<b>${row.dailyVelocity} 单/天</b> ｜ 可售天数：<b>${row.dos != null ? row.dos + '天' : '—'}</b> ｜ 历史DOS：<b>${row.historicalDos != null ? Math.round(row.historicalDos) + '天' : '—'}</b> ｜ 售罄率：<b>${row.sellThrough != null ? row.sellThrough.toFixed(2) : '—'}</b>
+          </div>
+        </div>
+
+        <div class="lxtd-card" style="padding:0;overflow:hidden;">
+          <div style="padding:9px 12px;border-bottom:1px solid var(--lxtd-line);display:flex;justify-content:space-between;align-items:center;">
+            <span class="lxtd-card-title" style="margin:0;">FBA 库存分类账进出流水（最近 ${fifo.recentEvents ? fifo.recentEvents.length : 0} 条变动）</span>
+            <span class="lxtd-meta">可售品 disposition=01 · 倒序</span>
+          </div>
+          <div class="lxtd-table-wrap" style="border:none;border-radius:0;max-height:240px;">
+            <table class="lxtd-table">
+              <thead>
+                <tr>
+                  <th>日期</th><th class="lxtd-num">期初</th><th class="lxtd-num">入库</th>
+                  <th class="lxtd-num">买家出库</th><th class="lxtd-num">退货/盘盈</th><th class="lxtd-num">其他扣减</th><th class="lxtd-num">期末</th>
+                </tr>
+              </thead>
+              <tbody>${eventRowsHtml || '<tr><td colspan="7" style="text-align:center;color:var(--lxtd-muted);padding:16px;">暂无库存变动流水</td></tr>'}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="lxtd-drawer-backdrop" data-act="drawer-backdrop">
+        <div class="lxtd-drawer" role="dialog" aria-label="单品 FIFO 批次库龄明细">
+          <div class="lxtd-drawer-header">
+            ${row.image ? `<img src="${escHtml(row.image)}" referrerpolicy="no-referrer" onerror="this.style.display='none'" alt=""/>` : ''}
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:15px;font-weight:650;word-break:break-all;">${escHtml(row.msku)}</div>
+              <div style="font-size:11px;color:#d6d2f2;margin-top:2px;">${asinLink}${row.fnsku ? ` · FNSKU ${escHtml(row.fnsku)}` : ''} · ${escHtml(row.seller_name)}（${escHtml(row.country)}）</div>
+              ${row.local_name ? `<div style="font-size:11px;color:#bdb7e6;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(row.local_name)}">${escHtml(row.local_name)}</div>` : ''}
+            </div>
+            <button type="button" class="lxtd-btn" style="background:#a99cdd1c;border-color:#a8a0ce70;color:#fff;padding:4px 9px;" data-act="query-fifo-refresh" data-key="${escHtml(key)}" ${isLoading ? 'disabled' : ''}>${isLoading ? '刷新中…' : '刷新分类账'}</button>
+            <button type="button" class="lxtd-close" data-act="close-fifo-drawer" title="关闭抽屉 (ESC)">×</button>
+          </div>
+          <div class="lxtd-drawer-body">${bodyHtml}</div>
+          <div class="lxtd-drawer-footer">
+            <span>来源：领星 FBA 库存分类账（可售品 FIFO 反推，不含财务成本写入）</span>
+            <button type="button" class="lxtd-btn" data-act="close-fifo-drawer">关闭抽屉</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderModal() {
     let overlay = document.getElementById(MODAL_ID);
     if (!state.modalOpen) {
@@ -3238,6 +3475,11 @@
     const maxIcon = state.maximized
       ? '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="8.5" height="8.5" rx="1.2"/><path d="M5.5 5V3.7c0-.7.5-1.2 1.2-1.2h6.1c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H11"/></svg>'
       : '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="1.4"/></svg>';
+
+    const prevSameTab = overlay.querySelector('.lxtd-body') && state.lastRenderedTab === state.activeTab;
+    const prevBodyScroll = prevSameTab ? overlay.querySelector('.lxtd-body').scrollTop : 0;
+    const prevTableScrolls = prevSameTab ? [...overlay.querySelectorAll('.lxtd-table-wrap')].map((el) => el.scrollTop) : [];
+    const prevDrawerScroll = overlay.querySelector('.lxtd-drawer-body') ? overlay.querySelector('.lxtd-drawer-body').scrollTop : 0;
 
     overlay.innerHTML = `
       <div class="lxtd-panel${state.maximized ? ' is-maximized' : ''}">
@@ -3298,8 +3540,20 @@
             <button type="button" class="lxtd-btn" data-act="close">关闭</button>
           </div>
         </div>
+        ${renderFifoDrawer()}
       </div>
     `;
+    state.lastRenderedTab = state.activeTab;
+    if (prevSameTab) {
+      const bodyEl = overlay.querySelector('.lxtd-body');
+      if (bodyEl) bodyEl.scrollTop = prevBodyScroll;
+      const curTables = overlay.querySelectorAll('.lxtd-table-wrap');
+      for (let i = 0; i < Math.min(curTables.length, prevTableScrolls.length); i++) {
+        curTables[i].scrollTop = prevTableScrolls[i];
+      }
+    }
+    const drawerBodyEl = overlay.querySelector('.lxtd-drawer-body');
+    if (drawerBodyEl && prevDrawerScroll > 0) drawerBodyEl.scrollTop = prevDrawerScroll;
     if (state.loading) {
       overlay.querySelectorAll('.lxtd-controls input, .lxtd-controls select').forEach((el) => { el.disabled = true; });
     }
@@ -3344,8 +3598,39 @@
       }
     }
     else if (act === 'reload-age') { loadInventoryAge(true); }
-    else if (act === 'query-fifo') { querySingleSkuFifo(actEl.getAttribute('data-key'), false); }
-    else if (act === 'query-fifo-refresh') { querySingleSkuFifo(actEl.getAttribute('data-key'), true); }
+    else if (act === 'query-fifo') {
+      const k = actEl.getAttribute('data-key') || '';
+      if (k) {
+        state.fifoDrawerKey = k;
+        renderModal();
+        querySingleSkuFifo(k, false);
+      }
+    }
+    else if (act === 'open-fifo-drawer') {
+      const k = actEl.getAttribute('data-key') || '';
+      if (k) {
+        state.fifoDrawerKey = k;
+        renderModal();
+        if (!state.fifoCache.has(k)) querySingleSkuFifo(k, false);
+      }
+    }
+    else if (act === 'query-fifo-refresh') {
+      const k = actEl.getAttribute('data-key') || '';
+      if (k) {
+        state.fifoDrawerKey = k;
+        querySingleSkuFifo(k, true);
+      }
+    }
+    else if (act === 'close-fifo-drawer') {
+      state.fifoDrawerKey = '';
+      renderModal();
+    }
+    else if (act === 'drawer-backdrop') {
+      if (e.target === actEl) {
+        state.fifoDrawerKey = '';
+        renderModal();
+      }
+    }
     else if (act === 'set-age-risk') { state.ageRiskFilter = actEl.getAttribute('data-val') || 'all'; state.agePage = 1; renderModal(); }
     else if (act === 'jump-age-store') {
       state.ageStoreFilter = actEl.getAttribute('data-sid') || 'all';
@@ -3449,7 +3734,14 @@
   }
 
   function onKeydown(e) {
-    if (e.key === 'Escape' && state.modalOpen) closeModal();
+    if (e.key === 'Escape' && state.modalOpen) {
+      if (state.fifoDrawerKey) {
+        state.fifoDrawerKey = '';
+        renderModal();
+      } else {
+        closeModal();
+      }
+    }
   }
 
   function mountToolbarButton() {
