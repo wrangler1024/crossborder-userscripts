@@ -597,13 +597,13 @@ test('库龄页签按需懒加载、支持勾选停售库存与分段筛选，�
   const ageTableText = document.querySelector('#lxtd-age-detail-anchor ~ .lxtd-table-wrap').textContent;
   assert.match(ageTableText, /可售天数/);
   assert.match(ageTableText, /历史DOS/);
-  assert.match(ageTableText, /首可售 11-01/);
+  assert.match(ageTableText, /开售 11-01/);
   const dosTips = [...document.querySelectorAll('#lxtd-age-detail-anchor ~ .lxtd-table-wrap .lxtd-tip')].map((el) => el.getAttribute('title') || '');
   assert.ok(dosTips.some((t) => t.includes('当前FBA可售 ÷ 真实日均销量')));
   assert.ok(dosTips.some((t) => t.includes('亚马逊历史供货天数')));
   assert.ok(dosTips.some((t) => t.includes('亚马逊FBA售罄率')));
   const ageCsv = api.core.buildInventoryAgeCsv(api.getFilteredAgeRows(), api.state.ageSummary.hasCostData);
-  assert.match(ageCsv, /首次可售日期/);
+  assert.match(ageCsv, /开售日期/);
   assert.match(ageCsv, /距60天清货线\(天\)/);
   assert.match(ageCsv, /可售天数/);
   assert.match(ageCsv, /历史供货天数\(DOS\)/);

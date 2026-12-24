@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.3.4
+// @version      0.3.5
 // @description  在领星「销售 → Listing」页面一键开展全量精铺测款与库存库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、可售/在途库存与 FBA 库龄分段，输出同龄 7/14 天破零率、店铺横向对比、四象限沉默款预警及库龄结构与超龄预警清单，并支持一键导出多 Sheet Excel 与 CSV（只读，范围以登录账号权限为准）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.3.4';
+  const SCRIPT_VERSION = '0.3.5';
   const LISTING_PAGE_SIZE = 200;
   const FBA_AGE_PAGE_SIZE = 2000;
   const AGE_CLEARANCE_LINE = 60;
@@ -1260,7 +1260,7 @@
 
     const s4Headers = [
       '店铺名称', '站点', '负责人', 'MSKU', 'ASIN', 'FNSKU', '本地品名', '数据来源', '测款分型',
-      '库龄风险等级', '处置建议', '最老库龄段', '首次可售日期', '当前库龄(天)', '距60天清货线(天)', '预计售罄库龄(天)',
+      '库龄风险等级', '处置建议', '最老库龄段', '开售日期', '当前库龄(天)', '距60天清货线(天)', '预计售罄库龄(天)',
       '库龄总件数', '0–30天', '31–60天', '61–90天', '91–180天', '181–270天', '271–365天', '365天+', '61天+占比',
       ...(showCost ? ['库龄总货值(¥)', '31–60天货值(¥)', '61–90天货值(¥)', '91天+货值(¥)', '总FBA货值(¥)'] : []),
       '真实日均销量', '可售天数', '当前可售', '在途/接收', '预留', '历史供货天数(DOS)', '售罄率', '预估冗余量', '下月预估仓储费', '库存健康状态', '亚马逊建议操作',
@@ -2660,13 +2660,13 @@
       const estAgeTxt = r.estCurrentAgeDays != null ? `${r.estAgeIsFloor ? '≥' : ''}${r.estCurrentAgeDays} 天` : '—';
       let ageTip = '当前无在库库龄数据';
       if (r.ageBasisSource === 'on_sale_date') {
-        ageTip = `按首次可售日（${r.on_sale_date}）起算，与亚马逊「${r.oldestBucketLabel}」分段一致（通常与FBA签收日差0–3天；多批补货以最老分段兜底）`;
+        ageTip = `按开售日期（${r.on_sale_date}，团队按FBA首次可售日维护）起算，与亚马逊「${r.oldestBucketLabel}」分段一致（通常与FBA签收日差0–3天；多批补货以最老分段兜底）`;
       } else if (r.ageBasisSource === 'bucket_floor_override') {
-        ageTip = `首次可售日为 ${r.on_sale_date}（在售${r.ageDays}天），但亚马逊库龄已进入「${r.oldestBucketLabel}」（入仓签收早于首次可售），按分段下限兜底`;
+        ageTip = `开售日期为 ${r.on_sale_date}（在售${r.ageDays}天），但亚马逊库龄已进入「${r.oldestBucketLabel}」（入仓签收早于开售日），按分段下限兜底`;
       } else if (r.ageBasisSource === 'bucket_cap') {
-        ageTip = `首次可售日为 ${r.on_sale_date}（已开售${r.ageDays}天），当前在库仅剩「${r.oldestBucketLabel}」新补货批次，按该分段上限估算`;
+        ageTip = `开售日期为 ${r.on_sale_date}（已开售${r.ageDays}天），当前在库仅剩「${r.oldestBucketLabel}」新补货批次，按该分段上限估算`;
       } else if (r.ageBasisSource === 'bucket_floor') {
-        ageTip = `缺少首次可售日期（未维护开售时间或停售商品），按亚马逊「${r.oldestBucketLabel}」分段下限显示`;
+        ageTip = `缺少开售日期（未维护开售时间或停售商品），按亚马逊「${r.oldestBucketLabel}」分段下限显示`;
       }
       let deadlineHtml = '';
       if (r.estCurrentAgeDays != null) {
@@ -2680,7 +2680,7 @@
           deadlineHtml = ` <span class="lxtd-meta">距60天剩${r.daysTo60}天</span>`;
         }
       }
-      const basisShort = r.on_sale_date ? `首可售 ${r.on_sale_date.slice(5)}` : (r.estCurrentAgeDays != null ? '缺首可售日' : '');
+      const basisShort = r.on_sale_date ? `开售 ${r.on_sale_date.slice(5)}` : (r.estCurrentAgeDays != null ? '缺开售日' : '');
       const projTxt = formatProjectedSelloutText(r);
       const projColor = r.willExceed90 ? 'var(--lxtd-red)' : 'var(--lxtd-ink)';
       const dosTxt = r.historicalDos != null ? `${Math.round(r.historicalDos)}天` : '—';
@@ -2817,7 +2817,7 @@
               <th>店铺 / 站点</th>
               <th>库龄风险与处置建议</th>
               <th>库龄分段（0-30 / 31-60 / 61-90 / 91+）</th>
-              <th class="lxtd-num" title="单批测款按首次可售日(开售时间)起算并与亚马逊库龄分段校核，通常与FBA签收日差0–3天；缺开售日或分段更老时按分段下限显示「≥N天」；同时展示距60天清货线/90天财务红线剩余天数">
+              <th class="lxtd-num" title="单批测款按开售日期(团队按FBA首次可售日维护)起算并与亚马逊库龄分段校核，通常与FBA签收日差0–3天；缺开售日或分段更老时按分段下限显示「≥N天」；同时展示距60天清货线/90天财务红线剩余天数">
                 <span class="lxtd-tip">库龄天数 / 预计售罄</span>
               </th>
               <th class="lxtd-num">库龄货值 / 下月仓费</th>
