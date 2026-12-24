@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.5.0
-// @description  在领星「销售 → Listing」页面一键开展全量精铺测款与 FIFO 库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、FBA 可售/在途库存与入库分类账先进先出（FIFO）批次，直接按 FIFO 口径输出全店库龄分段、精确库龄天数与红线倒计时，并支持点击单品在右侧抽屉查看剩余批次、货件号及分类账进出流水，一键导出多 Sheet Excel 与 CSV（只读）。
+// @version      0.5.1
+// @description  在领星「销售 → Listing」页面一键开展全量精铺测款与 FIFO 库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、FBA 可售/在途库存与 FBA 入库/货件接收先进先出（FIFO）批次，直接按 FIFO 口径输出全店库龄分段、精确库龄天数与红线倒计时，并支持点击单品在右侧抽屉查看剩余批次、货件号及分类账进出流水，一键导出多 Sheet Excel 与 CSV（只读）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
 // @run-at       document-idle
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.0';
+  const SCRIPT_VERSION = '0.5.1';
   const LISTING_PAGE_SIZE = 200;
   const FBA_AGE_PAGE_SIZE = 2000;
   const AGE_CLEARANCE_LINE = 60;
@@ -357,16 +357,19 @@
   }
 
   function indexReceiptEvents(rawRecords) {
+    const bySidMsku = new Map();
     const bySellerLocMsku = new Map();
     const bySellerMsku = new Map();
     for (const r of (rawRecords || [])) {
+      const sid = Number(r.sid || r.store_id || 0);
       const sellerId = String(r.sellerId || r.seller_id || '').trim();
       const msku = String(r.msku || r.seller_sku || '').trim();
       const date = parseYMD(r.date);
       const qty = Number(r.quantity ?? r.qty ?? 0);
-      if (!sellerId || !msku || !date || !Number.isFinite(qty) || qty === 0) continue;
+      if ((!sid && !sellerId) || !msku || !date || !Number.isFinite(qty) || qty === 0) continue;
       const loc = String(r.location || '').trim().toUpperCase();
       const ev = {
+        sid,
         sellerId,
         location: loc,
         msku,
@@ -375,25 +378,73 @@
         ref: String(r.referenceId || r.reference_id || '').trim(),
         fc: String(r.fulfillmentCenter || r.fulfillment_center || '').trim(),
       };
-      if (loc) {
+      if (sid) {
+        const k0 = `${sid}|${msku}`;
+        if (!bySidMsku.has(k0)) bySidMsku.set(k0, []);
+        bySidMsku.get(k0).push(ev);
+      }
+      if (sellerId && loc) {
         const k1 = `${sellerId}|${loc}|${msku}`;
         if (!bySellerLocMsku.has(k1)) bySellerLocMsku.set(k1, []);
         bySellerLocMsku.get(k1).push(ev);
       }
-      const k2 = `${sellerId}|${msku}`;
-      if (!bySellerMsku.has(k2)) bySellerMsku.set(k2, []);
-      bySellerMsku.get(k2).push(ev);
+      if (sellerId) {
+        const k2 = `${sellerId}|${msku}`;
+        if (!bySellerMsku.has(k2)) bySellerMsku.set(k2, []);
+        bySellerMsku.get(k2).push(ev);
+      }
     }
-    return { bySellerLocMsku, bySellerMsku };
+    return { bySidMsku, bySellerLocMsku, bySellerMsku };
   }
 
-  function lookupReceiptEvents(receiptIndex, sellerId, country, msku) {
-    if (!receiptIndex || !sellerId || !msku) return null;
+  function extractShipmentReceiveDate(ship) {
+    const info = Array.isArray(ship && ship.date_info) ? ship.date_info : [];
+    for (const statusName of ['RECEIVING', 'CHECKED_IN', 'DELIVERED', 'CLOSED', 'SHIPPED']) {
+      const hit = info.find((d) => String(d && d.status_name || '').toUpperCase() === statusName && d.status_time);
+      if (hit) {
+        const ymd = parseYMD(hit.status_time);
+        if (ymd) return ymd;
+      }
+    }
+    for (const raw of [ship && ship.received_time, ship && ship.first_receive_time, ship && ship.last_receive_time, ship && ship.gmt_create]) {
+      const ymd = parseYMD(raw);
+      if (ymd) return ymd;
+    }
+    return '';
+  }
+
+  function indexShipmentReceipts(shipmentList) {
+    const events = [];
+    for (const ship of (shipmentList || [])) {
+      if (!ship || typeof ship !== 'object') continue;
+      if (String(ship.shipment_status || '').toUpperCase() === 'CANCELLED') continue;
+      const sid = Number(ship.sid || ship.store_id || 0);
+      const recvDate = extractShipmentReceiveDate(ship);
+      if (!sid || !recvDate) continue;
+      const ref = String(ship.shipment_id || ship.shipment_sn || '').trim();
+      const fc = String(ship.destination_fulfillment_center_id || '').trim();
+      const items = Array.isArray(ship.item_list) ? ship.item_list : [];
+      for (const it of items) {
+        const msku = String((it && (it.msku || it.seller_sku)) || '').trim();
+        const qty = Number((it && it.quantity_received) || 0);
+        if (!msku || !Number.isFinite(qty) || qty <= 0) continue;
+        events.push({ sid, msku, date: recvDate, quantity: qty, referenceId: ref, fulfillmentCenter: fc });
+      }
+    }
+    return { index: indexReceiptEvents(events), count: events.length };
+  }
+
+  function lookupReceiptEvents(receiptIndex, sellerId, country, msku, sid = 0) {
+    if (!receiptIndex || !msku) return null;
+    if (sid && receiptIndex.bySidMsku) {
+      const bySid = receiptIndex.bySidMsku.get(`${Number(sid)}|${msku}`);
+      if (bySid && bySid.length) return bySid;
+    }
+    if (!sellerId) return null;
     const loc = countryToLocationCode(country);
     if (loc) {
       const exact = receiptIndex.bySellerLocMsku.get(`${sellerId}|${loc}|${msku}`);
       if (exact && exact.length) return exact;
-      // 同一 sellerId 若存在其他站点的记录，不跨站串用；仅当该 sellerId 无任何 location 维度数据时才回退。
       return null;
     }
     const fallback = receiptIndex.bySellerMsku.get(`${sellerId}|${msku}`);
@@ -1341,12 +1392,13 @@
 
     const calcReceiptFifo = (listing, fba) => {
       if (!receiptIndex || !fba) return null;
+      const sid = Number((listing && listing.sid) || fba.sid || 0);
       const sellerId = fba.seller_id || (listing && listing.seller_id) || '';
       const country = (listing && listing.country) || fba.country || '';
       const msku = (listing && listing.msku) || fba.msku || '';
       const targetQty = fba.ageTotalQty > 0 ? fba.ageTotalQty : (listing ? listing.sellable : fba.sellable);
       if (targetQty <= 0) return null;
-      const events = lookupReceiptEvents(receiptIndex, sellerId, country, msku);
+      const events = lookupReceiptEvents(receiptIndex, sellerId, country, msku, sid);
       if (!events || !events.length) return null;
       return computeFifoFromReceipts(events, targetQty, today, windowStartDate);
     };
@@ -1896,6 +1948,8 @@
     buildLedgerSlices,
     buildReceiptSlices,
     indexReceiptEvents,
+    extractShipmentReceiveDate,
+    indexShipmentReceipts,
     lookupReceiptEvents,
     bucketFifoLots,
     computeFifoFromReceipts,
@@ -1993,6 +2047,7 @@
     fifoErrorMap: new Map(),
     fifoDrawerKey: '',
     fifoReceiptIndex: null,
+    fifoReceiptSource: '', // 'ledger' | 'shipment' | ''
     fifoWindowStart: '',
     fifoBatchNotice: '',
     lastRenderedTab: 'overview',
@@ -2267,6 +2322,45 @@
     };
   }
 
+  async function fetchFbaShipmentReceipts(coveredSids, seq, onProgress) {
+    const appVm = getAppVm();
+    if (!appVm || typeof appVm.$post !== 'function') {
+      throw new Error('未检测到领星接口方法 $post');
+    }
+    const collected = [];
+    let offset = 0;
+    const length = 200;
+    let total = null;
+    let pageNo = 0;
+    const useSidFilter = state.scope !== 'all_onsale_stores' && Array.isArray(coveredSids) && coveredSids.length > 0 && coveredSids.length <= 20;
+
+    while (pageNo < 30) {
+      if (state.cancelRequested || seq !== state.diagnosisSeq) throw new Error('已取消库龄加载');
+      pageNo += 1;
+      const payload = { offset, length };
+      if (useSidFilter) payload.sids = coveredSids.join(',');
+      if (onProgress) {
+        const est = total != null ? Math.max(1, Math.ceil(total / length)) : '?';
+        onProgress(pageNo, est, collected.length, total);
+      }
+      const res = await postWithRetry(appVm, '/api/fba_shipment/showShipment_v2', payload, 1);
+      if (!res || Number(res.code) !== 1) {
+        throw new Error(extractErrorMsg(res));
+      }
+      const data = res.data || res;
+      const pageList = Array.isArray(data.list) ? data.list : [];
+      if (total == null) total = Number(data.total ?? pageList.length);
+      for (const s of pageList) collected.push(s);
+      if (!pageList.length) break;
+      offset += pageList.length;
+      if (offset >= total) break;
+      await sleep(40);
+    }
+    if (state.cancelRequested || seq !== state.diagnosisSeq) throw new Error('已取消库龄加载');
+    const indexed = indexShipmentReceipts(collected);
+    return { index: indexed.index, count: indexed.count, shipmentCount: collected.length };
+  }
+
   function recomputeInventoryAge() {
     if (!state.fbaAgeLoaded) return;
     const coveredSids = computeCoveredSids();
@@ -2303,8 +2397,10 @@
       if (seq !== state.diagnosisSeq) return;
       state.fbaAgeMap = result.map;
 
-      // 同步拉取近 340 天 FBA 入库批次（Receipts），直接按 FIFO 口径计算首页库龄分段与精确库龄天数。
+      // 优先拉取近 340 天 FBA 入库分类账（精确到站点日）；若账号无分类账权限，自动无缝切换至 FBA 货件接收批次（全员已有权限），继续按 FIFO 核算！
       let receiptCount = 0;
+      let shipmentCount = 0;
+      state.fifoReceiptSource = '';
       try {
         const recRes = await fetchFbaReceiptsBatch(result.map, coveredSids, seq, (sNo, sTotal, got) => {
           if (seq !== state.diagnosisSeq) return;
@@ -2313,21 +2409,43 @@
         });
         if (seq !== state.diagnosisSeq) return;
         state.fifoReceiptIndex = recRes.index;
+        state.fifoReceiptSource = recRes.index ? 'ledger' : '';
         state.fifoWindowStart = recRes.startYmd;
         receiptCount = recRes.count;
       } catch (recErr) {
         if (seq !== state.diagnosisSeq) return;
         const rMsg = extractErrorMsg(recErr);
         if (rMsg === '已取消库龄加载') throw recErr;
-        state.fifoReceiptIndex = null;
-        state.fifoWindowStart = '';
-        state.fifoBatchNotice = `当前账号暂无法读取 FBA 入库分类账（${rMsg}），首页已自动降级为亚马逊库龄分段口径`;
+        // 自动切换至全员有权限的 FBA 货件接收批次（/api/fba_shipment/showShipment_v2）完成 FIFO 核算
+        try {
+          const shipRes = await fetchFbaShipmentReceipts(coveredSids, seq, (pNo, est, got, tot) => {
+            if (seq !== state.diagnosisSeq) return;
+            state.fbaAgeProgressText = `正在按 FBA 货件接收记录核算 FIFO 批次：第 ${pNo}/${est} 页（已读 ${got}${tot != null ? '/' + tot : ''} 票货件）…`;
+            renderModal();
+          });
+          if (seq !== state.diagnosisSeq) return;
+          state.fifoReceiptIndex = shipRes.index;
+          state.fifoReceiptSource = shipRes.count > 0 ? 'shipment' : '';
+          state.fifoWindowStart = '';
+          receiptCount = shipRes.count;
+          shipmentCount = shipRes.shipmentCount;
+        } catch (shipErr) {
+          if (seq !== state.diagnosisSeq) return;
+          const sMsg = extractErrorMsg(shipErr);
+          if (sMsg === '已取消库龄加载') throw shipErr;
+          state.fifoReceiptIndex = null;
+          state.fifoReceiptSource = '';
+          state.fifoWindowStart = '';
+          state.fifoBatchNotice = `当前账号暂无法读取 FBA 入库分类账与货件接收记录（${sMsg}），首页已自动降级为亚马逊库龄分段口径`;
+        }
       }
 
       state.fbaAgeLoaded = true;
-      state.fbaAgeFetchMeta = state.fifoReceiptIndex
-        ? `FIFO 口径 · FBA库存 ${result.fetched} 条 + 近340天入库 ${receiptCount} 条`
-        : `亚马逊分段口径 · 已同步 FBA 非零库存 ${result.fetched} 条`;
+      state.fbaAgeFetchMeta = state.fifoReceiptSource === 'ledger'
+        ? `FIFO 口径（分类账）· FBA库存 ${result.fetched} 条 + 近340天入库 ${receiptCount} 条`
+        : (state.fifoReceiptSource === 'shipment'
+          ? `FIFO 口径（FBA货件）· FBA库存 ${result.fetched} 条 + ${shipmentCount} 票货件 / ${receiptCount} 条接收批次`
+          : `亚马逊分段口径 · 已同步 FBA 非零库存 ${result.fetched} 条`);
       state.fbaAgeProgressText = '';
       state.ageRiskFilter = 'all';
       state.ageStoreFilter = 'all';
@@ -2395,6 +2513,7 @@
     state.fifoErrorMap = new Map();
     state.fifoDrawerKey = '';
     state.fifoReceiptIndex = null;
+    state.fifoReceiptSource = '';
     state.fifoWindowStart = '';
     state.fifoBatchNotice = '';
   }
@@ -3663,7 +3782,10 @@
       if (isLoading) {
         ledgerCardBody = '<tr><td colspan="7" style="text-align:center;color:var(--lxtd-strong);padding:16px;">正在加载领星 FBA 每日进出流水…</td></tr>';
       } else if (err) {
-        ledgerCardBody = `<tr><td colspan="7" style="text-align:center;color:var(--lxtd-red);padding:14px;">${escHtml(err)} <button type="button" class="lxtd-fifo-btn" data-act="query-fifo-refresh" data-key="${escHtml(key)}">重试</button></td></tr>`;
+        const isPermErr = /权限|auth|403/i.test(err);
+        ledgerCardBody = isPermErr && receiptFifo
+          ? '<tr><td colspan="7" style="text-align:center;color:var(--lxtd-muted);padding:14px;">当前账号未开通 FBA 分类账每日流水权限；上方剩余 FIFO 批次已基于「FBA 货件接收记录」核算完成</td></tr>'
+          : `<tr><td colspan="7" style="text-align:center;color:var(--lxtd-red);padding:14px;">${escHtml(err)} <button type="button" class="lxtd-fifo-btn" data-act="query-fifo-refresh" data-key="${escHtml(key)}">重试</button></td></tr>`;
       } else if (ledgerFifo && ledgerFifo.recentEvents && ledgerFifo.recentEvents.length) {
         ledgerCardBody = ledgerFifo.recentEvents.map((ev) => `<tr>
           <td style="white-space:nowrap;">${escHtml(ev.date)}</td>
@@ -3992,7 +4114,12 @@
       if (k) {
         state.fifoDrawerKey = k;
         renderModal();
-        if (!state.fifoCache.has(k)) querySingleSkuFifo(k, false);
+        if (!state.fifoCache.has(k) && state.fifoReceiptSource !== 'shipment') {
+          querySingleSkuFifo(k, false);
+        } else if (state.fifoReceiptSource === 'shipment' && !state.fifoErrorMap.has(k)) {
+          state.fifoErrorMap.set(k, '当前账号无 FBA 分类账权限');
+          renderModal();
+        }
       }
     }
     else if (act === 'query-fifo-refresh') {

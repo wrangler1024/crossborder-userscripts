@@ -904,3 +904,100 @@ test('v0.5.0：全量入库 Reverse-FIFO 直接驱动首页库龄分段/天数/�
   assert.match(document.querySelector('.lxtd-drawer').textContent, /FIFO 精确分段 vs 亚马逊原始分段核对/);
   await new Promise((r) => setTimeout(r, 30));
 });
+
+test('v0.5.1：无分类账权限时自动无缝切换至 FBA 货件接收批次核算 FIFO（无需额外开权限）', async (t) => {
+  const indexed = Core.indexShipmentReceipts([
+    {
+      sid: 1, shipment_id: 'FBA-OLD', shipment_status: 'CLOSED', destination_fulfillment_center_id: 'YHM1',
+      date_info: [{ status_name: 'RECEIVING', status_time: '2026-10-15 10:00' }],
+      item_list: [{ msku: 'M1', quantity_received: 20 }],
+    },
+    {
+      sid: 1, shipment_id: 'FBA-NEW', shipment_status: 'RECEIVING', destination_fulfillment_center_id: 'YYC4',
+      date_info: [{ status_name: 'RECEIVING', status_time: '2026-12-05 08:00' }],
+      item_list: [{ msku: 'M1', quantity_received: 30 }],
+    },
+    {
+      sid: 1, shipment_id: 'FBA-CANCEL', shipment_status: 'CANCELLED',
+      date_info: [{ status_name: 'RECEIVING', status_time: '2026-12-10 08:00' }],
+      item_list: [{ msku: 'M1', quantity_received: 99 }],
+    },
+  ]);
+  assert.equal(indexed.count, 2);
+  const evs = Core.lookupReceiptEvents(indexed.index, '', '加拿大', 'M1', 1);
+  const rf = Core.computeFifoFromReceipts(evs, 35, TODAY);
+  assert.equal(rf.batchCount, 2);
+  assert.equal(rf.oldestDate, '2026-10-15');
+  assert.equal(rf.lots[0].ref, 'FBA-OLD');
+  assert.equal(rf.lots[0].remQty, 5);
+  assert.equal(rf.lots[1].ref, 'FBA-NEW');
+  assert.equal(rf.lots[1].remQty, 30);
+
+  // JSDOM end-to-end: detail/query returns 无权限 -> seamlessly falls back to showShipment_v2 -> 0 warning banner, full FIFO!
+  const dom = new JSDOM('<div id="app"><div class="ak-operate-section"></div></div>', {
+    url: 'https://erp.lingxing.com/erp/listing', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const shipCalls = [];
+  document.querySelector('#app').__vue__ = {
+    $options: { name: 'ScListing' },
+    getParams: () => ({ sids: '1' }),
+    $get: async () => ({ sellers: [{ sid: 1, name: 'Store-CA', country: '加拿大' }] }),
+    $gwPost: async (path) => {
+      if (path === '/cost/center/ods/detail/query') return { code: 0, msg: '暂无操作权限，请先开启权限' };
+      return {
+        code: 1,
+        data: {
+          total: 1,
+          list: [{
+            store_id: 1, seller_name: 'Store-CA', marketplace: '加拿大', msku: 'M1', asin: 'B0M1',
+            open_date: '2026-10-01', on_sale_time: '2026-10-15', status: 1, fulfillment_channel_type: 'FBA',
+            afn_fulfillable_quantity: 25, thirty_volume: 10, fourteen_volume: 5,
+          }],
+        },
+      };
+    },
+    $post: async (path, payload) => {
+      if (path === '/api/fba_shipment/showShipment_v2') {
+        shipCalls.push(payload);
+        return {
+          code: 1,
+          data: {
+            total: 1,
+            list: [{
+              sid: 1, shipment_id: 'FBA-SHIP-1', shipment_status: 'CLOSED', destination_fulfillment_center_id: 'YHM1',
+              date_info: [{ status_name: 'RECEIVING', status_time: '2026-11-03 22:00' }],
+              item_list: [{ msku: 'M1', quantity_received: 30 }],
+            }],
+          },
+        };
+      }
+      return {
+        code: 1,
+        data: {
+          total: 1,
+          list: [{
+            sid: 1, seller_id: 'S1', seller_name: 'Store-CA', seller_sku: 'M1', asin: 'B0M1',
+            afn_fulfillable_quantity: 25, inv_age_31_to_60_days: 25, inv_age_31_to_60_price: '500',
+          }],
+        },
+      };
+    },
+  };
+  window.eval(fs.readFileSync(require.resolve('../lingxing-listing-test-diagnosis.user.js'), 'utf8'));
+  const api = window.__lxTestDiag;
+  t.after(() => { api.teardown(); window.close(); });
+  api.state.modalOpen = true;
+  await api.runDiagnosis();
+  document.querySelector('[data-act="tab"][data-val="inventory_age"]').click();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(shipCalls.length, 1);
+  assert.equal(api.state.fifoReceiptSource, 'shipment');
+  assert.equal(api.state.fifoBatchNotice, '');
+  assert.equal(api.state.ageSummary.fifoMatchedSkus, 1);
+  assert.equal(api.state.ageRows[0].fifoFromReceipts.oldestDate, '2026-11-03');
+  document.querySelector('[data-act="open-fifo-drawer"]').click();
+  assert.match(document.querySelector('.lxtd-drawer').textContent, /FBA-SHIP-1/);
+  assert.match(document.querySelector('.lxtd-drawer').textContent, /已基于「FBA 货件接收记录」核算完成/);
+});
