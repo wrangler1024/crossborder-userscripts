@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.3.1
+// @version      0.3.2
 // @description  在领星「销售 → Listing」页面一键开展全量精铺测款与库存库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、可售/在途库存与 FBA 库龄分段，输出同龄 7/14 天破零率、店铺横向对比、四象限沉默款预警及库龄结构与超龄预警清单，并支持一键导出多 Sheet Excel 与 CSV（只读，范围以登录账号权限为准）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.3.1';
+  const SCRIPT_VERSION = '0.3.2';
   const LISTING_PAGE_SIZE = 200;
   const FBA_AGE_PAGE_SIZE = 2000;
   const AGE_CLEARANCE_LINE = 60;
@@ -1245,7 +1245,7 @@
       '库龄风险等级', '处置建议', '最老库龄段', '估算当前库龄(天)', '预计售罄库龄(天)',
       '库龄总件数', '0–30天', '31–60天', '61–90天', '91–180天', '181–270天', '271–365天', '365天+', '61天+占比',
       ...(showCost ? ['库龄总货值(¥)', '31–60天货值(¥)', '61–90天货值(¥)', '91天+货值(¥)', '总FBA货值(¥)'] : []),
-      '真实日均销量', '当前可售', '在途/接收', '预留', '历史供货天数', '售罄率', '预估冗余量', '下月预估仓储费', '库存健康状态', '亚马逊建议操作',
+      '真实日均销量', '可售支撑(天)', '当前可售', '在途/接收', '预留', '历史供货天数(DOS)', '售罄率', '预估冗余量', '下月预估仓储费', '库存健康状态', '亚马逊建议操作',
     ];
     const s4Matrix = (ageRows || []).map((r) => [
       r.seller_name, r.country, r.principal, r.msku, r.asin, r.fnsku, r.local_name, r.sourceLabel, r.categoryLabel,
@@ -1254,14 +1254,14 @@
       r.selloutStalled ? '无法售罄(0动销)' : (r.projectedSelloutAge ?? ''),
       r.ageTotalQty, r.b0_30, r.b31_60, r.b61_90, r.b91_180, r.b181_270, r.b271_365, r.b365_plus, fmtPct(r.ratio61Plus),
       ...(showCost ? [r.ageTotalCost ?? '', r.cost31_60 ?? '', r.cost61_90 ?? '', r.age91PlusCost ?? '', r.totalStockCost ?? ''] : []),
-      r.dailyVelocity, r.sellable, r.inbound, r.reserved,
+      r.dailyVelocity, r.dos ?? '', r.sellable, r.inbound, r.reserved,
       r.historicalDos ?? '', r.sellThrough ?? '', r.excessQty,
       r.nextMonthStorageFee != null ? `${r.currency}${r.nextMonthStorageFee.toFixed(2)}` : '',
       r.healthStatus, r.recommendedAction,
     ]);
     const s4Widths = showCost
-      ? [20, 9, 10, 22, 14, 14, 24, 16, 14, 18, 40, 12, 14, 16, 11, 9, 9, 9, 10, 10, 10, 9, 10, 13, 13, 13, 13, 13, 12, 10, 10, 9, 12, 9, 11, 14, 12, 18]
-      : [20, 9, 10, 22, 14, 14, 24, 16, 14, 18, 40, 12, 14, 16, 11, 9, 9, 9, 10, 10, 10, 9, 10, 12, 10, 10, 9, 12, 9, 11, 14, 12, 18];
+      ? [20, 9, 10, 22, 14, 14, 24, 16, 14, 18, 40, 12, 14, 16, 11, 9, 9, 9, 10, 10, 10, 9, 10, 13, 13, 13, 13, 13, 12, 12, 10, 10, 9, 15, 9, 11, 14, 12, 18]
+      : [20, 9, 10, 22, 14, 14, 24, 16, 14, 18, 40, 12, 14, 16, 11, 9, 9, 9, 10, 10, 10, 9, 10, 12, 12, 10, 10, 9, 15, 9, 11, 14, 12, 18];
 
     return {
       s3Headers,
@@ -2158,6 +2158,11 @@
       .lxtd-age-seg.seg-watch.has-val { background: #fff6df; color: var(--lxtd-amber); }
       .lxtd-age-seg.seg-danger.has-val { background: #fff0e6; color: var(--lxtd-orange); }
       .lxtd-age-seg.seg-over90.has-val { background: #fcefeb; color: var(--lxtd-red); }
+      .lxtd-tip {
+        cursor: help;
+        text-decoration: underline dotted #a39dc4;
+        text-underline-offset: 2px;
+      }
       .lxtd-kpi-label, .lxtd-meta { font-size: 11px; color: var(--lxtd-muted); }
       .lxtd-kpi-val { font-size: 20px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
       .lxtd-kpi-sub { font-size: 11px; color: var(--lxtd-copy); margin-top: 2px; }
@@ -2424,11 +2429,11 @@
           <div class="lxtd-meta">在售 ${r.ageDays != null ? r.ageDays + ' 天' : '—'}</div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
-          <div><b>${r.dailyVelocity}</b> 单/天</div>
+          <div><span class="lxtd-tip" title="真实日均销量 = max(近30天销量, 近14天销量) ÷ min(30, 已开售天数)"><b>${r.dailyVelocity}</b> 单/天</span></div>
           <div class="lxtd-meta">14d:${r.vol14} / 30d:${r.vol30}</div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
-          <div>可售 <b>${r.sellable}</b>${r.dos != null ? ` <span style="color:${r.dos < 21 ? 'var(--lxtd-red)' : 'var(--lxtd-muted)'};font-size:11px;">(${r.dos}天)</span>` : ''}</div>
+          <div>可售 <b>${r.sellable}</b>${r.dos != null ? ` <span class="lxtd-tip" style="color:${r.dos < 21 ? 'var(--lxtd-red)' : 'var(--lxtd-muted)'};font-size:11px;" title="可售支撑 = 当前FBA可售 ÷ 真实日均销量（估算当前现货还能撑几天，不含在途和预留）">(撑${r.dos}天)</span>` : ''}</div>
           <div class="lxtd-meta">在途 ${r.inbound} · 预留 ${r.reserved}</div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
@@ -2466,8 +2471,8 @@
               <th>分型与诊断建议</th>
               <th>开售 / 首单日</th>
               <th class="lxtd-num">破零耗时 / 在售</th>
-              <th class="lxtd-num">真实日均 / 销量</th>
-              <th class="lxtd-num">可售 / 在途</th>
+              <th class="lxtd-num"><span class="lxtd-tip" title="真实日均销量 = max(近30天销量, 近14天销量) ÷ min(30, 已开售天数)">真实日均</span> / 销量</th>
+              <th class="lxtd-num">可售(<span class="lxtd-tip" title="可售支撑 = 当前FBA可售 ÷ 真实日均销量（估算现货可卖天数，不含在途与预留）">支撑天</span>) / 在途</th>
               <th class="lxtd-num">售价 / 评分 / 30d广告</th>
             </tr>
           </thead>
@@ -2671,8 +2676,16 @@
           <div class="lxtd-meta">${r.nextMonthStorageFee != null ? `下月仓费 ${escHtml(r.currency)}${r.nextMonthStorageFee.toFixed(2)}` : (r.healthStatus || '—')}</div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
-          <div><b>${r.dailyVelocity}</b> 单/天</div>
-          <div class="lxtd-meta">DOS ${escHtml(dosTxt)} · 售罄率 ${escHtml(stTxt)}</div>
+          <div>
+            <span class="lxtd-tip" title="真实日均销量 = max(近30天销量, 近14天销量) ÷ min(30, 已开售天数)"><b>${r.dailyVelocity}</b> 单/天</span>
+            <span class="lxtd-meta"> · </span>
+            <span class="lxtd-tip" style="color:${r.dos != null && r.dos < 21 ? 'var(--lxtd-red)' : 'var(--lxtd-ink)'};" title="可售支撑 = 当前FBA可售 ÷ 真实日均销量（估算当前现货按近期销速还能卖几天，不含在途与预留）">可售撑 <b>${r.dos != null ? r.dos + '天' : '—'}</b></span>
+          </div>
+          <div class="lxtd-meta">
+            <span class="lxtd-tip" title="亚马逊历史供货天数（取近30天短期与近90天长期中的较大值：日均库存÷日均发货；低于28天可能触发低量库存费）">历史DOS ${escHtml(dosTxt)}</span>
+            <span> · </span>
+            <span class="lxtd-tip" title="亚马逊FBA售罄率 = 过去90天已售出库件数 ÷ 过去90天日均在库可售件数（比值/倍数，非百分比；≥2.0较健康）">售罄率 ${escHtml(stTxt)}</span>
+          </div>
         </td>
         <td class="lxtd-num" style="white-space:nowrap;">
           <div>可售 <b>${r.sellable}</b></div>
@@ -2761,7 +2774,9 @@
               <th>库龄分段（0-30 / 31-60 / 61-90 / 91+）</th>
               <th class="lxtd-num">估算库龄 / 预计售罄</th>
               <th class="lxtd-num">库龄货值 / 下月仓费</th>
-              <th class="lxtd-num">真实日均 / DOS</th>
+              <th class="lxtd-num" title="真实日均=近30/14天较大销量÷实际开售天数(上限30)；可售撑=当前可售÷真实日均；历史DOS=亚马逊30/90天历史供货天数较大值(低量库存费口径)；售罄率=90天出库÷日均库存比值">
+                <span class="lxtd-tip">真实日均 / 可售撑 / 历史DOS</span>
+              </th>
               <th class="lxtd-num">可售 / 在途 / 预留</th>
             </tr>
           </thead>
