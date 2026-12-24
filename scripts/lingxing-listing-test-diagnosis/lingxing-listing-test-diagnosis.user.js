@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         领星 ERP Listing 测款诊断助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts
-// @version      0.5.1
-// @description  在领星「销售 → Listing」页面一键开展全量精铺测款与 FIFO 库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、FBA 可售/在途库存与 FBA 入库/货件接收先进先出（FIFO）批次，直接按 FIFO 口径输出全店库龄分段、精确库龄天数与红线倒计时，并支持点击单品在右侧抽屉查看剩余批次、货件号及分类账进出流水，一键导出多 Sheet Excel 与 CSV（只读）。
+// @version      0.6.0
+// @description  在领星「销售 → Listing」页面一键开展全量精铺测款与 FIFO 库龄诊断：基于开售时间、首单时间、真实日均销量、广告花费、FBA 可售/在途库存与 FBA 入库/云端 OpenAPI 分类账/货件接收先进先出（FIFO）批次，直接按 FIFO 口径输出全店库龄分段、精确库龄天数与红线倒计时，并支持点击单品在右侧抽屉查看剩余批次、货件号及分类账进出流水，一键导出多 Sheet Excel 与 CSV（只读）。
 // @author       Jeff / Samforo
 // @match        https://erp.lingxing.com/erp/*
 // @run-at       document-idle
 // @grant        none
 // @sandbox      raw
+// @connect      ledger.samforo.icu
 // @homepageURL  https://github.com/wrangler1024/crossborder-userscripts/tree/main/scripts/lingxing-listing-test-diagnosis
 // @supportURL   https://github.com/wrangler1024/crossborder-userscripts/issues
 // @downloadURL  https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-listing-test-diagnosis/lingxing-listing-test-diagnosis.user.js
@@ -17,7 +18,9 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.1';
+  const SCRIPT_VERSION = '0.6.0';
+  const CLOUD_LEDGER_BASE = 'https://ledger.samforo.icu';
+  const CLOUD_LEDGER_TIMEOUT_MS = 60000;
   const LISTING_PAGE_SIZE = 200;
   const FBA_AGE_PAGE_SIZE = 2000;
   const AGE_CLEARANCE_LINE = 60;
@@ -1931,6 +1934,83 @@
     return '\uFEFF' + lines.join('\r\n');
   }
 
+  // ==================== 云端分类账只读桥（v0.6.0） ====================
+  // 领星浏览器内的 FBA 库存分类账（/cost/center/ods/*）只对超管开放，子账号会报「暂无操作权限」。
+  // 此时把同一个请求改用广州云端只读桥 https://ledger.samforo.icu：
+  //   - 请求头 X-LX-Context 带当前领星登录态摘要（cookie 里的 authToken 等，只用于云端校验）；
+  //   - 云端拿这份登录态向领星核对「当前可见店铺」，只返回该账号店铺权限内的分类账记录；
+  //   - 仅只读，不落盘。页面登录态失效或没有网络时仍回退到原有的 FBA 货件接收批次。
+  function cloudContextFromCookieString(cookieText) {
+    const jar = {};
+    String(cookieText || '').split(/;\s*/).forEach((part) => {
+      const i = part.indexOf('=');
+      if (i > 0) jar[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+    });
+    const authToken = jar.authToken || jar['auth-token'] || '';
+    if (!authToken) return null;
+    return {
+      authToken,
+      zid: jar.zid || '',
+      uid: jar.uid || '',
+      companyId: jar.company_id || jar.companyId || '',
+      envKey: jar.envKey || jar.env_key || '',
+    };
+  }
+
+  function encodeCloudContext(ctx) {
+    const bytes = new TextEncoder().encode(JSON.stringify(ctx));
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  function readCloudContext() {
+    try {
+      const ctx = cloudContextFromCookieString(document.cookie);
+      if (!ctx) return null;
+      try {
+        const app = getAppVm();
+        const st = app && app.$store && app.$store.state;
+        if (st) {
+          const mi = st.myInfo || {};
+          ctx.userName = String(st.userName || '').slice(0, 60);
+          ctx.loginEnv = String(mi.login_env || '');
+        }
+      } catch (e) {}
+      return ctx;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function cloudLedgerPost(path, payload) {
+    const ctx = readCloudContext();
+    if (!ctx) throw new Error('未读取到领星登录态，无法调用云端分类账');
+    if (typeof fetch !== 'function') throw new Error('当前页面不支持云端分类账请求');
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), CLOUD_LEDGER_TIMEOUT_MS) : null;
+    try {
+      const resp = await fetch(CLOUD_LEDGER_BASE + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-LX-Context': encodeCloudContext(ctx) },
+        body: JSON.stringify(payload),
+        credentials: 'omit',
+        signal: controller ? controller.signal : undefined,
+      });
+      let data = null;
+      try { data = await resp.json(); } catch (e) {}
+      if (!resp.ok || !data || Number(data.code) !== 1) {
+        const detail = (data && (data.error || data.msg)) || `HTTP ${resp.status}`;
+        throw new Error(`云端分类账：${detail}`);
+      }
+      return data;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   const Core = {
     SCRIPT_VERSION,
     DEFAULT_CONFIG,
@@ -1974,6 +2054,8 @@
     buildDiagnosisXlsx,
     buildDiagnosisCsv,
     buildInventoryAgeCsv,
+    cloudContextFromCookieString,
+    encodeCloudContext,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -2048,6 +2130,7 @@
     fifoDrawerKey: '',
     fifoReceiptIndex: null,
     fifoReceiptSource: '', // 'ledger' | 'shipment' | ''
+    fifoLedgerVia: '', // '' | 'browser'（页面直连分类账）| 'cloud'（广州云端只读桥）
     fifoWindowStart: '',
     fifoBatchNotice: '',
     lastRenderedTab: 'overview',
@@ -2259,9 +2342,10 @@
     };
   }
 
-  async function fetchFbaReceiptsBatch(fbaAgeMap, coveredSids, seq, onProgress) {
+  async function fetchFbaReceiptsBatch(fbaAgeMap, coveredSids, seq, onProgress, transport = 'browser') {
+    const useCloud = transport === 'cloud';
     const appVm = getAppVm();
-    if (!appVm || typeof appVm.$gwPost !== 'function') {
+    if (!useCloud && (!appVm || typeof appVm.$gwPost !== 'function')) {
       throw new Error('未检测到领星网关方法 $gwPost');
     }
     const coveredSet = new Set((coveredSids || []).map(Number).filter(Boolean));
@@ -2303,7 +2387,9 @@
           length,
         };
         if (useLocFilter) payload.locations = locations;
-        const res = await gwPostWithRetry(appVm, '/cost/center/ods/detail/query', payload, 1);
+        const res = useCloud
+          ? await cloudLedgerPost('/v1/ledger/detail', payload)
+          : await gwPostWithRetry(appVm, '/cost/center/ods/detail/query', payload, 1);
         if (!res || Number(res.code) !== 1) {
           throw new Error(extractErrorMsg(res));
         }
@@ -2319,6 +2405,7 @@
       index: indexReceiptEvents(allRecords),
       count: allRecords.length,
       startYmd,
+      via: transport,
     };
   }
 
@@ -2397,10 +2484,12 @@
       if (seq !== state.diagnosisSeq) return;
       state.fbaAgeMap = result.map;
 
-      // 优先拉取近 340 天 FBA 入库分类账（精确到站点日）；若账号无分类账权限，自动无缝切换至 FBA 货件接收批次（全员已有权限），继续按 FIFO 核算！
+      // 优先拉取近 340 天 FBA 入库分类账（精确到站点日）；若账号无分类账权限，先试广州云端只读桥
+      // （领星 OpenAPI 分类账，按本人可见店铺鉴权），仍不可用再无缝切换 FBA 货件接收批次。
       let receiptCount = 0;
       let shipmentCount = 0;
       state.fifoReceiptSource = '';
+      state.fifoLedgerVia = '';
       try {
         const recRes = await fetchFbaReceiptsBatch(result.map, coveredSids, seq, (sNo, sTotal, got) => {
           if (seq !== state.diagnosisSeq) return;
@@ -2410,39 +2499,64 @@
         if (seq !== state.diagnosisSeq) return;
         state.fifoReceiptIndex = recRes.index;
         state.fifoReceiptSource = recRes.index ? 'ledger' : '';
+        state.fifoLedgerVia = recRes.index ? 'browser' : '';
         state.fifoWindowStart = recRes.startYmd;
         receiptCount = recRes.count;
       } catch (recErr) {
         if (seq !== state.diagnosisSeq) return;
         const rMsg = extractErrorMsg(recErr);
         if (rMsg === '已取消库龄加载') throw recErr;
-        // 自动切换至全员有权限的 FBA 货件接收批次（/api/fba_shipment/showShipment_v2）完成 FIFO 核算
+        // 浏览器无分类账权限 → 先试广州云端只读桥（领星 OpenAPI 分类账，按本人可见店铺鉴权）
+        let cloudOk = false;
         try {
-          const shipRes = await fetchFbaShipmentReceipts(coveredSids, seq, (pNo, est, got, tot) => {
+          const cloudRes = await fetchFbaReceiptsBatch(result.map, coveredSids, seq, (sNo, sTotal, got) => {
             if (seq !== state.diagnosisSeq) return;
-            state.fbaAgeProgressText = `正在按 FBA 货件接收记录核算 FIFO 批次：第 ${pNo}/${est} 页（已读 ${got}${tot != null ? '/' + tot : ''} 票货件）…`;
+            state.fbaAgeProgressText = `正在通过广州云端只读桥拉取 FBA 入库批次（FIFO 核算）：第 ${sNo}/${sTotal} 时段（已获取 ${got} 条入库）…`;
             renderModal();
-          });
+          }, 'cloud');
           if (seq !== state.diagnosisSeq) return;
-          state.fifoReceiptIndex = shipRes.index;
-          state.fifoReceiptSource = shipRes.count > 0 ? 'shipment' : '';
-          state.fifoWindowStart = '';
-          receiptCount = shipRes.count;
-          shipmentCount = shipRes.shipmentCount;
-        } catch (shipErr) {
+          state.fifoReceiptIndex = cloudRes.index;
+          state.fifoReceiptSource = cloudRes.index ? 'ledger' : '';
+          state.fifoLedgerVia = cloudRes.index ? 'cloud' : '';
+          state.fifoWindowStart = cloudRes.startYmd;
+          receiptCount = cloudRes.count;
+          cloudOk = true;
+        } catch (cloudErr) {
           if (seq !== state.diagnosisSeq) return;
-          const sMsg = extractErrorMsg(shipErr);
-          if (sMsg === '已取消库龄加载') throw shipErr;
-          state.fifoReceiptIndex = null;
-          state.fifoReceiptSource = '';
-          state.fifoWindowStart = '';
-          state.fifoBatchNotice = `当前账号暂无法读取 FBA 入库分类账与货件接收记录（${sMsg}），首页已自动降级为亚马逊库龄分段口径`;
+          const cMsg = extractErrorMsg(cloudErr);
+          if (cMsg === '已取消库龄加载') throw cloudErr;
+        }
+        if (!cloudOk) {
+          // 自动切换至全员有权限的 FBA 货件接收批次（/api/fba_shipment/showShipment_v2）完成 FIFO 核算
+          try {
+            const shipRes = await fetchFbaShipmentReceipts(coveredSids, seq, (pNo, est, got, tot) => {
+              if (seq !== state.diagnosisSeq) return;
+              state.fbaAgeProgressText = `正在按 FBA 货件接收记录核算 FIFO 批次：第 ${pNo}/${est} 页（已读 ${got}${tot != null ? '/' + tot : ''} 票货件）…`;
+              renderModal();
+            });
+            if (seq !== state.diagnosisSeq) return;
+            state.fifoReceiptIndex = shipRes.index;
+            state.fifoReceiptSource = shipRes.count > 0 ? 'shipment' : '';
+            state.fifoWindowStart = '';
+            receiptCount = shipRes.count;
+            shipmentCount = shipRes.shipmentCount;
+          } catch (shipErr) {
+            if (seq !== state.diagnosisSeq) return;
+            const sMsg = extractErrorMsg(shipErr);
+            if (sMsg === '已取消库龄加载') throw shipErr;
+            state.fifoReceiptIndex = null;
+            state.fifoReceiptSource = '';
+            state.fifoWindowStart = '';
+            state.fifoBatchNotice = `当前账号暂无法读取 FBA 入库分类账与货件接收记录（${sMsg}），首页已自动降级为亚马逊库龄分段口径`;
+          }
         }
       }
 
       state.fbaAgeLoaded = true;
       state.fbaAgeFetchMeta = state.fifoReceiptSource === 'ledger'
-        ? `FIFO 口径（分类账）· FBA库存 ${result.fetched} 条 + 近340天入库 ${receiptCount} 条`
+        ? (state.fifoLedgerVia === 'cloud'
+          ? `FIFO 口径（云端分类账）· FBA库存 ${result.fetched} 条 + 近340天入库 ${receiptCount} 条`
+          : `FIFO 口径（分类账）· FBA库存 ${result.fetched} 条 + 近340天入库 ${receiptCount} 条`)
         : (state.fifoReceiptSource === 'shipment'
           ? `FIFO 口径（FBA货件）· FBA库存 ${result.fetched} 条 + ${shipmentCount} 票货件 / ${receiptCount} 条接收批次`
           : `亚马逊分段口径 · 已同步 FBA 非零库存 ${result.fetched} 条`);
@@ -2514,6 +2628,7 @@
     state.fifoDrawerKey = '';
     state.fifoReceiptIndex = null;
     state.fifoReceiptSource = '';
+    state.fifoLedgerVia = '';
     state.fifoWindowStart = '';
     state.fifoBatchNotice = '';
   }
@@ -2557,9 +2672,21 @@
             length,
           };
           if (loc) payload.locations = [loc];
-          const res = await gwPostWithRetry(appVm, '/cost/center/ods/summary/query', payload, 1);
-          if (!res || Number(res.code) !== 1) {
-            throw new Error(extractErrorMsg(res));
+          let res = null;
+          if (state.fifoLedgerVia === 'cloud') {
+            // 已确认浏览器直连分类账无权限：直接走广州云端只读桥，避免每次再撞权限墙
+            res = await cloudLedgerPost('/v1/ledger/summary', payload);
+          } else {
+            try {
+              res = await gwPostWithRetry(appVm, '/cost/center/ods/summary/query', payload, 1);
+              if (!res || Number(res.code) !== 1) {
+                throw new Error(extractErrorMsg(res));
+              }
+            } catch (browserErr) {
+              if (seq !== state.diagnosisSeq || state.cancelRequested) return;
+              if (extractErrorMsg(browserErr) === '已取消库龄加载') throw browserErr;
+              res = await cloudLedgerPost('/v1/ledger/summary', payload);
+            }
           }
           const pageRecs = (res.data && Array.isArray(res.data.records)) ? res.data.records : [];
           allRecords.push(...pageRecs);
@@ -3880,7 +4007,7 @@
 
         <div class="lxtd-card" style="padding:0;overflow:hidden;">
           <div style="padding:9px 12px;border-bottom:1px solid var(--lxtd-line);display:flex;justify-content:space-between;align-items:center;">
-            <span class="lxtd-card-title" style="margin:0;">FBA 库存分类账每日进出流水${ledgerFifo && ledgerFifo.recentEvents ? `（最近 ${ledgerFifo.recentEvents.length} 条变动）` : ''}</span>
+            <span class="lxtd-card-title" style="margin:0;">${state.fifoLedgerVia === 'cloud' ? '云端 ' : ''}FBA 库存分类账每日进出流水${ledgerFifo && ledgerFifo.recentEvents ? `（最近 ${ledgerFifo.recentEvents.length} 条变动）` : ''}</span>
             <span class="lxtd-meta">可售品 disposition=01 · 倒序</span>
           </div>
           <div class="lxtd-table-wrap" style="border:none;border-radius:0;max-height:220px;">
@@ -3913,7 +4040,7 @@
           </div>
           <div class="lxtd-drawer-body">${bodyHtml}</div>
           <div class="lxtd-drawer-footer">
-            <span>来源：领星 FBA 入库明细与库存分类账（先进先出 FIFO 核算，纯只读）</span>
+            <span>来源：${state.fifoLedgerVia === 'cloud' ? '领星 FBA 库存分类账 · 广州云端只读桥（OpenAPI）' : '领星 FBA 入库明细与库存分类账'}（先进先出 FIFO 核算，纯只读）</span>
             <button type="button" class="lxtd-btn" data-act="close-fifo-drawer">关闭抽屉</button>
           </div>
         </div>
