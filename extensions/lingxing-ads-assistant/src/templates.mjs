@@ -1,7 +1,8 @@
 export const TEMPLATE_SCHEMA='lingxing-ads-template-v1';
 export const TEMPLATE_CATALOG_SCHEMA='lingxing-ads-template-catalog-v1';
 export const STANDARD_TEMPLATE_ID='team-standard-v1';
-export const PRESETS_URL='https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/presets.json';
+export const PRESETS_URL='https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/presets.json';
+export const PRESETS_FALLBACK_URL='https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/presets.json';
 export const MAX_TEMPLATE_FILE_BYTES=256*1024;
 export const MAX_TEMPLATES_STORAGE_BYTES=512*1024;
 
@@ -388,22 +389,29 @@ export function mergeTemplateCatalog({remoteTemplates=[],importedTemplates=[],dr
   return {templates:[...byId.values()],cleanedImported,cleanedDrafts};
 }
 
-export async function fetchRemotePresets({fetcher=fetch,url=PRESETS_URL,timeoutMs=8000}={}){
-  const controller=new AbortController();
-  const timer=setTimeout(()=>controller.abort(),timeoutMs);
-  try{
-    const response=await fetcher(url,{method:'GET',cache:'no-store',signal:controller.signal});
-    if(!response.ok)throw new Error(`HTTP ${response.status}`);
-    const data=await response.json();
-    if(!data||!Array.isArray(data.templates))throw new Error('团队模板清单格式无效');
-    const maintainerUidHashes=Array.isArray(data.maintainerUidHashes)?data.maintainerUidHashes.filter(v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v)):[];
-    const templates=[];
-    for(const raw of data.templates){
-      const norm=normalizeTemplate(raw,{source:raw?.id===STANDARD_TEMPLATE_ID?'official':'team',locked:true});
-      if(!validateTemplate(norm).length)templates.push(norm);
+export async function fetchRemotePresets({fetcher=fetch,url=PRESETS_URL,fallbackUrl=PRESETS_FALLBACK_URL,timeoutMs=8000}={}){
+  const urls=[url,...(fallbackUrl&&fallbackUrl!==url?[fallbackUrl]:[])];
+  let lastError=null;
+  for(const targetUrl of urls){
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),timeoutMs);
+    try{
+      const response=await fetcher(targetUrl,{method:'GET',cache:'no-store',signal:controller.signal});
+      if(!response.ok)throw new Error(`HTTP ${response.status}`);
+      const data=await response.json();
+      if(!data||!Array.isArray(data.templates))throw new Error('团队模板清单格式无效');
+      const maintainerUidHashes=Array.isArray(data.maintainerUidHashes)?data.maintainerUidHashes.filter(v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v)):[];
+      const templates=[];
+      for(const raw of data.templates){
+        const norm=normalizeTemplate(raw,{source:raw?.id===STANDARD_TEMPLATE_ID?'official':'team',locked:true});
+        if(!validateTemplate(norm).length)templates.push(norm);
+      }
+      return {maintainerUidHashes,templates,fetchedAt:new Date().toISOString(),sourceUrl:targetUrl};
+    }catch(error){
+      lastError=error;
+    }finally{
+      clearTimeout(timer);
     }
-    return {maintainerUidHashes,templates,fetchedAt:new Date().toISOString()};
-  }finally{
-    clearTimeout(timer);
   }
+  throw lastError||new Error('团队模板清单拉取失败');
 }
