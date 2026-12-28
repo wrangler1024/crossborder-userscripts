@@ -6,7 +6,7 @@ import {applicationBundle,bundleModule,moduleRoot} from './bundle.mjs';
 
 const {version,entryCode,code,templateBase64}=await applicationBundle();
 const out=path.resolve(moduleRoot,'../../scripts/lingxing-ads-assistant');
-const base='https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/lingxing-ads-assistant';
+const base='https://ads.samforo.icu/userscripts/lingxing-ads-assistant/lingxing-ads-assistant';
 const adapters=await Promise.all(['extension/storage-service.mjs','extension/launcher-settings.mjs','userscript/storage.mjs','userscript/bootstrap.mjs'].map(name=>bundleModule(path.join(moduleRoot,name))));
 // Keep the installer/editor small: CodeMirror otherwise renders the bundled
 // spreadsheet tables as tens of thousands of nodes before the script even runs.

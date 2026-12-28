@@ -1,4 +1,4 @@
-// Generated shared runtime 0.11.4. Do not edit by hand.
+// Generated shared runtime 0.11.5. Do not edit by hand.
 function startLingxingAdsAssistant(){'use strict';
 const window=typeof unsafeWindow==='undefined'?globalThis.window:unsafeWindow;
 // The legacy page only offers navigation. No ERP session or business storage is used.
@@ -141,8 +141,9 @@ function detailDefaultRow(){return [...DETAIL_INPUT_HEADERS.map(()=>''),...DETAI
 const TEMPLATE_SCHEMA='lingxing-ads-template-v1';
 const TEMPLATE_CATALOG_SCHEMA='lingxing-ads-template-catalog-v1';
 const STANDARD_TEMPLATE_ID='team-standard-v1';
-const PRESETS_URL='https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/presets.json';
-const PRESETS_FALLBACK_URL='https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/presets.json';
+const PRESETS_URL='https://ads.samforo.icu/userscripts/lingxing-ads-assistant/presets.json';
+const PRESETS_FALLBACK_URL='https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/presets.json';
+const PRESETS_RAW_FALLBACK_URL='https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/presets.json';
 const MAX_TEMPLATE_FILE_BYTES=256*1024;
 const MAX_TEMPLATES_STORAGE_BYTES=512*1024;
 
@@ -546,8 +547,9 @@ function mergeTemplateCatalog({remoteTemplates=[],importedTemplates=[],draftTemp
   return {templates:[...byId.values()],cleanedImported,cleanedDrafts};
 }
 
-async function fetchRemotePresets({fetcher=fetch,url=PRESETS_URL,fallbackUrl=PRESETS_FALLBACK_URL,timeoutMs=8000}={}){
-  const urls=[url,...(fallbackUrl&&fallbackUrl!==url?[fallbackUrl]:[])];
+async function fetchRemotePresets({fetcher=fetch,url=PRESETS_URL,fallbackUrl=PRESETS_FALLBACK_URL,fallbackUrls=null,timeoutMs=8000}={}){
+  const candidates=Array.isArray(fallbackUrls)?[url,...fallbackUrls]:[url,fallbackUrl,PRESETS_RAW_FALLBACK_URL];
+  const urls=[...new Set(candidates.filter(Boolean))];
   let lastError=null;
   for(const targetUrl of urls){
     const controller=new AbortController();
@@ -574,7 +576,7 @@ async function fetchRemotePresets({fetcher=fetch,url=PRESETS_URL,fallbackUrl=PRE
 }
 
 const MODEL_VERSION = 'sop-20261110-preview-v4';
-const APP_VERSION = '0.11.4';
+const APP_VERSION = '0.11.5';
 const MIN_ACTIVE_STOCK=10;
 const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
 function assertCreationStock(stock,state,minEnableStock=MIN_ACTIVE_STOCK){
@@ -3359,7 +3361,7 @@ function bootUserscript({XLSX,win,templateBase64,registerMenu}){
   const open=()=>{if(app)app.open();else win.postMessage({type:'LX_ADS_LAUNCHER_CONTROL',action:'open'},win.location.origin);};
   registerMenu('打开广告创建助手',open);
   registerMenu('显示广告助手侧边入口',()=>{if(app)app.showLauncher();else open();});
-  registerMenu('检查广告助手更新',()=>win.open('https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js','_blank','noopener'));
+  registerMenu('检查广告助手更新',()=>win.open('https://ads.samforo.icu/userscripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js','_blank','noopener'));
   return app;
 }
 
