@@ -1,7 +1,7 @@
 import {DETAIL_PARAMETERS} from './template-spec.mjs';
-import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_TARGET_MATCH_LABELS,normalizeTemplate,computeTemplateFallbackBase,templateSnapshotOf} from './templates.mjs';
+import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_TARGET_MATCH_LABELS,normalizeTemplate,computeTemplateFallbackBase,templateSnapshotOf,formatTemplateTargetRange} from './templates.mjs';
 export const MODEL_VERSION = 'sop-20261110-preview-v4';
-export const APP_VERSION = '0.11.3';
+export const APP_VERSION = '0.11.4';
 export const MIN_ACTIVE_STOCK=10;
 export const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
 export function assertCreationStock(stock,state,minEnableStock=MIN_ACTIVE_STOCK){
@@ -45,14 +45,16 @@ export function lines(value) { return clean(value).split(/\r?\n/).map(clean).fil
 export function timestamp(date = new Date()) { const p=n=>String(n).padStart(2,'0');return `${date.getFullYear()}-${p(date.getMonth()+1)}-${p(date.getDate())}-${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`; }
 export function evaluateChannelIssues(record, template=null) {
   const tpl=template?normalizeTemplate(template):STANDARD_TEMPLATE;
-  const maxKw=tpl.channels?.keywords?.maxCount??5;
-  const minTgt=tpl.channels?.targets?.minCount??3;
-  const maxTgt=tpl.channels?.targets?.maxCount??5;
+  const maxKw=tpl.channels?.keywords?.maxCount;
+  const minTgt=tpl.channels?.targets?.minCount;
+  const maxTgt=tpl.channels?.targets?.maxCount;
   const keepFormula=arr=>(Array.isArray(arr)?arr:[]).filter(msg=>/含公式/.test(msg));
   const kwIssues=keepFormula(record.channelIssues?.keywords);
   const tgtIssues=keepFormula(record.channelIssues?.targets);
-  if(record.keywords.length>maxKw) kwIssues.push(maxKw===5?'广泛关键词应为1–5个，一行一个；留空则跳过':`关键词应为1–${maxKw}个，一行一个；留空则跳过`);
-  if(record.targets.length&&(record.targets.length<minTgt||record.targets.length>maxTgt)) tgtIssues.push(minTgt===3&&maxTgt===5?'扩展ASIN应为3–5个，一行一个；留空则跳过':`定位ASIN应为${minTgt}–${maxTgt}个，一行一个；留空则跳过`);
+  if(maxKw!==null&&maxKw!==undefined&&record.keywords.length>maxKw) kwIssues.push(maxKw===5?'广泛关键词应为1–5个，一行一个；留空则跳过':`关键词应为1–${maxKw}个，一行一个；留空则跳过`);
+  if(record.targets.length&&((minTgt!==null&&minTgt!==undefined&&record.targets.length<minTgt)||(maxTgt!==null&&maxTgt!==undefined&&record.targets.length>maxTgt))){
+    tgtIssues.push(minTgt===3&&maxTgt===5?'扩展ASIN应为3–5个，一行一个；留空则跳过':`定位ASIN应为${formatTemplateTargetRange(minTgt??null,maxTgt??null)}，一行一个；留空则跳过`);
+  }
   if(record.keywords.some(v=>v.length>80)) kwIssues.push('关键词过长，请核对是否粘贴了整段标题');
   if(new Set(record.keywords.map(v=>v.toLocaleLowerCase())).size!==record.keywords.length) kwIssues.push('关键词重复，请去重');
   if(record.targets.some(v=>!/^[A-Z0-9]{10}$/.test(v))) tgtIssues.push('竞品ASIN格式错误');

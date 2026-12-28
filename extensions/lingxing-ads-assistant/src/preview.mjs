@@ -42,14 +42,14 @@ function markPreviewEdit(record){record.previewEdited=true;record.editedAt=new D
 export function addPreviewKeyword(record,value,template=null){
   requireEditablePreview(record);
   const activeTpl=template||record.activeTemplate||null;
-  const maxKeywords=activeTpl?.channels?.keywords?.maxCount??5;
+  const maxKeywords=activeTpl?activeTpl.channels?.keywords?.maxCount:5;
   if(record.channelIssues?.keywords?.length)throw new Error('请先修正Excel中的关键词格式后重新导入');
   const word=clean(value);
   if(!word)throw new Error('请填写要添加的关键词');
   if(/[\r\n\t]/.test(word))throw new Error('每次添加一个关键词，不要换行或粘贴多个单元格');
   if(word.length>80)throw new Error('关键词不能超过80个字符');
   if(record.keywords.some(v=>previewQuoteKey('keywords',v)===previewQuoteKey('keywords',word)))throw new Error('此关键词已在当前预览中');
-  if(record.keywords.length>=maxKeywords)throw new Error(`当前模板最多${maxKeywords}个关键词，请先剔除不需要的词`);
+  if(maxKeywords!==null&&maxKeywords!==undefined&&record.keywords.length>=maxKeywords)throw new Error(`当前模板最多${maxKeywords}个关键词，请先剔除不需要的词`);
   record.keywords.push(word);markPreviewEdit(record);rebuildPreview(record,activeTpl);return word;
 }
 export function removePreviewKeyword(record,index){

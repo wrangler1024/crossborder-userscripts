@@ -52,6 +52,18 @@ const tplClone=value=>JSON.parse(JSON.stringify(value));
 const tplClean=value=>String(value??'').trim();
 const tplRound2Down=value=>Math.floor(Number(value)*100+1e-8)/100;
 const tplNum=(value,fallback)=>{const n=Number(value);return Number.isFinite(n)?n:fallback;};
+const tplOptionalInt=(value,fallback)=>{
+  if(value===undefined)return fallback;
+  if(value===null||tplClean(value)==='')return null;
+  const n=Number(value);
+  return Number.isFinite(n)?Math.round(n):NaN;
+};
+export function formatTemplateTargetRange(minCount,maxCount){
+  if(minCount===null&&maxCount===null)return '不限制';
+  if(minCount===null)return `最多${maxCount}个`;
+  if(maxCount===null)return `最少${minCount}个`;
+  return `${minCount}–${maxCount}个`;
+}
 
 export function createStandardTemplate(){
   return {
@@ -128,7 +140,7 @@ export function normalizeTemplate(raw,{source,locked}={}){
       out.channels.keywords={
         enabled:raw.channels.keywords.enabled!==false,
         matchType:tplClean(raw.channels.keywords.matchType||base.channels.keywords.matchType),
-        maxCount:Math.round(tplNum(raw.channels.keywords.maxCount,base.channels.keywords.maxCount)),
+        maxCount:tplOptionalInt(raw.channels.keywords.maxCount,base.channels.keywords.maxCount),
         suffix:tplClean(raw.channels.keywords.suffix||base.channels.keywords.suffix).slice(0,40)
       };
     }
@@ -136,8 +148,8 @@ export function normalizeTemplate(raw,{source,locked}={}){
       out.channels.targets={
         enabled:raw.channels.targets.enabled!==false,
         matchType:tplClean(raw.channels.targets.matchType||base.channels.targets.matchType),
-        minCount:Math.round(tplNum(raw.channels.targets.minCount,base.channels.targets.minCount)),
-        maxCount:Math.round(tplNum(raw.channels.targets.maxCount,base.channels.targets.maxCount)),
+        minCount:tplOptionalInt(raw.channels.targets.minCount,base.channels.targets.minCount),
+        maxCount:tplOptionalInt(raw.channels.targets.maxCount,base.channels.targets.maxCount),
         suffix:tplClean(raw.channels.targets.suffix||base.channels.targets.suffix).slice(0,40)
       };
     }
@@ -217,8 +229,12 @@ export function validateTemplate(tpl){
   if(!tplClean(ch.targets?.suffix)||/[\u0000-\u001f\u007f]/.test(ch.targets.suffix))errs.push('商品投放命名后缀无效');
   if(!Object.hasOwn(TEMPLATE_KW_MATCH_LABELS,ch.keywords?.matchType))errs.push('关键词匹配方式无效');
   if(!Object.hasOwn(TEMPLATE_TARGET_MATCH_LABELS,ch.targets?.matchType))errs.push('商品定位方式无效');
-  if(!Number.isInteger(ch.keywords?.maxCount)||ch.keywords.maxCount<1||ch.keywords.maxCount>20)errs.push('关键词数量上限需在1–20之间');
-  if(!Number.isInteger(ch.targets?.minCount)||!Number.isInteger(ch.targets?.maxCount)||ch.targets.minCount<1||ch.targets.maxCount<ch.targets.minCount||ch.targets.maxCount>20)errs.push('商品定位数量范围需在1–20之间');
+  const kwMax=ch.keywords?.maxCount;
+  if(kwMax!==null&&(!Number.isInteger(kwMax)||kwMax<1||kwMax>500))errs.push('关键词数量上限需留空（不限制）或为1–500的整数');
+  const tgtMin=ch.targets?.minCount,tgtMax=ch.targets?.maxCount;
+  if(tgtMin!==null&&(!Number.isInteger(tgtMin)||tgtMin<1||tgtMin>500))errs.push('定位ASIN最少数量需留空（不限制）或为1–500的整数');
+  if(tgtMax!==null&&(!Number.isInteger(tgtMax)||tgtMax<1||tgtMax>500))errs.push('定位ASIN最多数量需留空（不限制）或为1–500的整数');
+  if(tgtMin!==null&&tgtMax!==null&&tgtMax<tgtMin)errs.push('定位ASIN最多数量不能小于最少数量');
   for(const [k,label,min,max] of [
     ['autoCloseSubMult','自动紧密/同类建议价倍率',0.3,1.5],
     ['autoLooseCompMult','自动宽泛/关联建议价倍率',0.3,1.5],
@@ -269,8 +285,9 @@ export function diffTemplate(tpl,focusSite=null){
     if(tpl.channels?.keywords?.matchType!==std.channels.keywords.matchType){
       diffs.push({label:'关键词匹配',from:TEMPLATE_KW_MATCH_LABELS[std.channels.keywords.matchType],to:TEMPLATE_KW_MATCH_LABELS[tpl.channels.keywords.matchType]});
     }
-    if(Number(tpl.channels?.keywords?.maxCount)!==Number(std.channels.keywords.maxCount)){
-      diffs.push({label:'关键词数量上限',from:`${std.channels.keywords.maxCount}个`,to:`${tpl.channels.keywords.maxCount}个`});
+    if((tpl.channels?.keywords?.maxCount??null)!==(std.channels.keywords.maxCount??null)){
+      const kwFmt=v=>v===null?'不限制':`${v}个`;
+      diffs.push({label:'关键词数量上限',from:kwFmt(std.channels.keywords.maxCount),to:kwFmt(tpl.channels.keywords.maxCount)});
     }
   }
   if(tpl.channels?.targets?.enabled!==std.channels.targets.enabled){
@@ -279,8 +296,8 @@ export function diffTemplate(tpl,focusSite=null){
     if(tpl.channels?.targets?.matchType!==std.channels.targets.matchType){
       diffs.push({label:'商品定位方式',from:TEMPLATE_TARGET_MATCH_LABELS[std.channels.targets.matchType],to:TEMPLATE_TARGET_MATCH_LABELS[tpl.channels.targets.matchType]});
     }
-    if(Number(tpl.channels?.targets?.minCount)!==Number(std.channels.targets.minCount)||Number(tpl.channels?.targets?.maxCount)!==Number(std.channels.targets.maxCount)){
-      diffs.push({label:'定位ASIN数量范围',from:`${std.channels.targets.minCount}–${std.channels.targets.maxCount}个`,to:`${tpl.channels.targets.minCount}–${tpl.channels.targets.maxCount}个`});
+    if((tpl.channels?.targets?.minCount??null)!==(std.channels.targets.minCount??null)||(tpl.channels?.targets?.maxCount??null)!==(std.channels.targets.maxCount??null)){
+      diffs.push({label:'定位ASIN数量范围',from:formatTemplateTargetRange(std.channels.targets.minCount,std.channels.targets.maxCount),to:formatTemplateTargetRange(tpl.channels.targets.minCount,tpl.channels.targets.maxCount)});
     }
   }
   if(Math.abs(tpl.bidRules.autoCloseSubMult-std.bidRules.autoCloseSubMult)>1e-6||Math.abs(tpl.bidRules.autoLooseCompMult-std.bidRules.autoLooseCompMult)>1e-6){

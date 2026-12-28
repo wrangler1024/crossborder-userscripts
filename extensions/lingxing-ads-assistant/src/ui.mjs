@@ -1,5 +1,5 @@
 import {SITES,MODEL_VERSION,APP_VERSION,MIN_ACTIVE_STOCK,resolveProfile,validateProduct,findSiblingAds,evaluateChannelIssues,timestamp,totals,clean,channelInputs,AUTO_TYPES,AUTO_LABELS,selectedAutoTypes} from './model.mjs';
-import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_KW_MATCH_LABELS,TEMPLATE_TARGET_MATCH_LABELS,computeTemplateFallbackBase,diffTemplate,isMaintainerHash,mergeTemplateCatalog,fetchRemotePresets} from './templates.mjs';
+import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_KW_MATCH_LABELS,TEMPLATE_TARGET_MATCH_LABELS,computeTemplateFallbackBase,diffTemplate,isMaintainerHash,mergeTemplateCatalog,fetchRemotePresets,formatTemplateTargetRange} from './templates.mjs';
 import {createTemplateIcon,templateSourceBadge,openTemplateImportDialog,openTemplateManagerDialog,TEMPLATE_UI_STYLE} from './template-ui.mjs';
 import {observeSession,createClient} from './client.mjs';
 import {initializePreview,finalPreviewPlans,previewValues,previewQuote,previewTargetBid,addPreviewKeyword,removePreviewKeyword,selectPreviewAuto,togglePreviewHighBid,applyPreviewQuotes,failPreviewQuotes} from './preview.mjs';
@@ -490,7 +490,8 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     const targetMatch=tpl.channels.targets.matchType||'asinExpandedFrom';
     const kwMatchShort={BROAD:'广泛',PHRASE:'词组',EXACT:'精准'}[kwMatch]||'广泛';
     const targetShort=targetMatch==='asinSameAs'?'精准ASIN':'仅扩展';
-    const label={auto:`自动 · 已选 ${chosen.length}/4 类`,keywords:`关键词 · ${kwMatchShort} ${chosen.length}/${tpl.channels.keywords.maxCount}`,targets:`商品 · ${targetShort} ${chosen.length}/${tpl.channels.targets.maxCount}`}[key];
+    const kwMax=tpl.channels.keywords.maxCount,tgtMin=tpl.channels.targets.minCount,tgtMax=tpl.channels.targets.maxCount;
+    const label={auto:`自动 · 已选 ${chosen.length}/4 类`,keywords:`关键词 · ${kwMatchShort} ${kwMax===null?`${chosen.length} 个`:`${chosen.length}/${kwMax}`}`,targets:`商品 · ${targetShort} ${tgtMax===null?`${chosen.length} 个`:`${chosen.length}/${tgtMax}`}`}[key];
     const number={auto:'01',keywords:'02',targets:'03'}[key];
     const section=el('section',{class:'campaign','data-channel':key},el('div',{class:'campaign-heading'},el('h3',{},el('span',{class:'campaign-number'},number),el('span',{},label)),el('span',{class:'budget'},c?`日预算 ${money(c.budget,c.currency)}`:'未纳入活动预算')));
     if(g)section.append(el('dl',{class:'names'},el('dt',{},'活动'),el('dd',{},c.name),el('dt',{},'广告组'),el('dd',{},g.name)));
@@ -522,11 +523,11 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     if(rows.length){const t=table(headers,rows);t.classList.add('target-table');[...t.querySelectorAll('tbody tr')].forEach((row,i)=>{row.dataset.quoteValue=values[i];});section.append(t);}
     if(key==='keywords'){
       section.append(el('form',{class:'keyword-editor',onsubmit:e=>{e.preventDefault();addKeyword(r);}},el('input',{id:'keyword-input',type:'text',value:r.keywordDraft||'',maxlength:80,placeholder:`输入一个${kwMatchShort}关键词`,'aria-label':`新增${kwMatchShort}关键词`,'data-static-disabled':!!inputErrors,disabled:state.running||!!inputErrors,oninput:e=>{r.keywordDraft=e.target.value;void persistPreview();}}),el('button',{class:'add-keyword',type:'submit','data-static-disabled':!!inputErrors,disabled:state.running||!!inputErrors},'添加并获取建议价')));
-      section.append(el('small',{class:'muted'},`最多${tpl.channels.keywords.maxCount}个；全部剔除时不生成关键词活动。新增词取得建议价后纳入预览。`));
+      section.append(el('small',{class:'muted'},`${kwMax===null?'不限制数量':`最多${kwMax}个`}；全部剔除时不生成关键词活动。新增词取得建议价后纳入预览。`));
       if(r.editError)section.append(el('p',{class:'edit-error',role:'alert'},r.editError));
     }
     if(key==='auto')section.append(el('small',{class:'muted'},'只生成勾选的自动投放目标；全部取消时不生成自动活动。'));
-    if(key==='targets')section.append(el('small',{class:'muted'},`当前模板要求定位ASIN为 ${tpl.channels.targets.minCount}–${tpl.channels.targets.maxCount} 个；留空时不生成商品投放活动。`));
+    if(key==='targets')section.append(el('small',{class:'muted'},`当前模板定位ASIN数量：${formatTemplateTargetRange(tgtMin,tgtMax)}；留空时不生成商品投放活动。`));
     return section;
   }
   function renderDetail(){

@@ -1,4 +1,4 @@
-// Generated shared runtime 0.11.3. Do not edit by hand.
+// Generated shared runtime 0.11.4. Do not edit by hand.
 function startLingxingAdsAssistant(){'use strict';
 const window=typeof unsafeWindow==='undefined'?globalThis.window:unsafeWindow;
 // The legacy page only offers navigation. No ERP session or business storage is used.
@@ -192,6 +192,18 @@ const tplClone=value=>JSON.parse(JSON.stringify(value));
 const tplClean=value=>String(value??'').trim();
 const tplRound2Down=value=>Math.floor(Number(value)*100+1e-8)/100;
 const tplNum=(value,fallback)=>{const n=Number(value);return Number.isFinite(n)?n:fallback;};
+const tplOptionalInt=(value,fallback)=>{
+  if(value===undefined)return fallback;
+  if(value===null||tplClean(value)==='')return null;
+  const n=Number(value);
+  return Number.isFinite(n)?Math.round(n):NaN;
+};
+function formatTemplateTargetRange(minCount,maxCount){
+  if(minCount===null&&maxCount===null)return '不限制';
+  if(minCount===null)return `最多${maxCount}个`;
+  if(maxCount===null)return `最少${minCount}个`;
+  return `${minCount}–${maxCount}个`;
+}
 
 function createStandardTemplate(){
   return {
@@ -268,7 +280,7 @@ function normalizeTemplate(raw,{source,locked}={}){
       out.channels.keywords={
         enabled:raw.channels.keywords.enabled!==false,
         matchType:tplClean(raw.channels.keywords.matchType||base.channels.keywords.matchType),
-        maxCount:Math.round(tplNum(raw.channels.keywords.maxCount,base.channels.keywords.maxCount)),
+        maxCount:tplOptionalInt(raw.channels.keywords.maxCount,base.channels.keywords.maxCount),
         suffix:tplClean(raw.channels.keywords.suffix||base.channels.keywords.suffix).slice(0,40)
       };
     }
@@ -276,8 +288,8 @@ function normalizeTemplate(raw,{source,locked}={}){
       out.channels.targets={
         enabled:raw.channels.targets.enabled!==false,
         matchType:tplClean(raw.channels.targets.matchType||base.channels.targets.matchType),
-        minCount:Math.round(tplNum(raw.channels.targets.minCount,base.channels.targets.minCount)),
-        maxCount:Math.round(tplNum(raw.channels.targets.maxCount,base.channels.targets.maxCount)),
+        minCount:tplOptionalInt(raw.channels.targets.minCount,base.channels.targets.minCount),
+        maxCount:tplOptionalInt(raw.channels.targets.maxCount,base.channels.targets.maxCount),
         suffix:tplClean(raw.channels.targets.suffix||base.channels.targets.suffix).slice(0,40)
       };
     }
@@ -357,8 +369,12 @@ function validateTemplate(tpl){
   if(!tplClean(ch.targets?.suffix)||/[\u0000-\u001f\u007f]/.test(ch.targets.suffix))errs.push('商品投放命名后缀无效');
   if(!Object.hasOwn(TEMPLATE_KW_MATCH_LABELS,ch.keywords?.matchType))errs.push('关键词匹配方式无效');
   if(!Object.hasOwn(TEMPLATE_TARGET_MATCH_LABELS,ch.targets?.matchType))errs.push('商品定位方式无效');
-  if(!Number.isInteger(ch.keywords?.maxCount)||ch.keywords.maxCount<1||ch.keywords.maxCount>20)errs.push('关键词数量上限需在1–20之间');
-  if(!Number.isInteger(ch.targets?.minCount)||!Number.isInteger(ch.targets?.maxCount)||ch.targets.minCount<1||ch.targets.maxCount<ch.targets.minCount||ch.targets.maxCount>20)errs.push('商品定位数量范围需在1–20之间');
+  const kwMax=ch.keywords?.maxCount;
+  if(kwMax!==null&&(!Number.isInteger(kwMax)||kwMax<1||kwMax>500))errs.push('关键词数量上限需留空（不限制）或为1–500的整数');
+  const tgtMin=ch.targets?.minCount,tgtMax=ch.targets?.maxCount;
+  if(tgtMin!==null&&(!Number.isInteger(tgtMin)||tgtMin<1||tgtMin>500))errs.push('定位ASIN最少数量需留空（不限制）或为1–500的整数');
+  if(tgtMax!==null&&(!Number.isInteger(tgtMax)||tgtMax<1||tgtMax>500))errs.push('定位ASIN最多数量需留空（不限制）或为1–500的整数');
+  if(tgtMin!==null&&tgtMax!==null&&tgtMax<tgtMin)errs.push('定位ASIN最多数量不能小于最少数量');
   for(const [k,label,min,max] of [
     ['autoCloseSubMult','自动紧密/同类建议价倍率',0.3,1.5],
     ['autoLooseCompMult','自动宽泛/关联建议价倍率',0.3,1.5],
@@ -409,8 +425,9 @@ function diffTemplate(tpl,focusSite=null){
     if(tpl.channels?.keywords?.matchType!==std.channels.keywords.matchType){
       diffs.push({label:'关键词匹配',from:TEMPLATE_KW_MATCH_LABELS[std.channels.keywords.matchType],to:TEMPLATE_KW_MATCH_LABELS[tpl.channels.keywords.matchType]});
     }
-    if(Number(tpl.channels?.keywords?.maxCount)!==Number(std.channels.keywords.maxCount)){
-      diffs.push({label:'关键词数量上限',from:`${std.channels.keywords.maxCount}个`,to:`${tpl.channels.keywords.maxCount}个`});
+    if((tpl.channels?.keywords?.maxCount??null)!==(std.channels.keywords.maxCount??null)){
+      const kwFmt=v=>v===null?'不限制':`${v}个`;
+      diffs.push({label:'关键词数量上限',from:kwFmt(std.channels.keywords.maxCount),to:kwFmt(tpl.channels.keywords.maxCount)});
     }
   }
   if(tpl.channels?.targets?.enabled!==std.channels.targets.enabled){
@@ -419,8 +436,8 @@ function diffTemplate(tpl,focusSite=null){
     if(tpl.channels?.targets?.matchType!==std.channels.targets.matchType){
       diffs.push({label:'商品定位方式',from:TEMPLATE_TARGET_MATCH_LABELS[std.channels.targets.matchType],to:TEMPLATE_TARGET_MATCH_LABELS[tpl.channels.targets.matchType]});
     }
-    if(Number(tpl.channels?.targets?.minCount)!==Number(std.channels.targets.minCount)||Number(tpl.channels?.targets?.maxCount)!==Number(std.channels.targets.maxCount)){
-      diffs.push({label:'定位ASIN数量范围',from:`${std.channels.targets.minCount}–${std.channels.targets.maxCount}个`,to:`${tpl.channels.targets.minCount}–${tpl.channels.targets.maxCount}个`});
+    if((tpl.channels?.targets?.minCount??null)!==(std.channels.targets.minCount??null)||(tpl.channels?.targets?.maxCount??null)!==(std.channels.targets.maxCount??null)){
+      diffs.push({label:'定位ASIN数量范围',from:formatTemplateTargetRange(std.channels.targets.minCount,std.channels.targets.maxCount),to:formatTemplateTargetRange(tpl.channels.targets.minCount,tpl.channels.targets.maxCount)});
     }
   }
   if(Math.abs(tpl.bidRules.autoCloseSubMult-std.bidRules.autoCloseSubMult)>1e-6||Math.abs(tpl.bidRules.autoLooseCompMult-std.bidRules.autoLooseCompMult)>1e-6){
@@ -557,7 +574,7 @@ async function fetchRemotePresets({fetcher=fetch,url=PRESETS_URL,fallbackUrl=PRE
 }
 
 const MODEL_VERSION = 'sop-20261110-preview-v4';
-const APP_VERSION = '0.11.3';
+const APP_VERSION = '0.11.4';
 const MIN_ACTIVE_STOCK=10;
 const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
 function assertCreationStock(stock,state,minEnableStock=MIN_ACTIVE_STOCK){
@@ -601,14 +618,16 @@ function lines(value) { return clean(value).split(/\r?\n/).map(clean).filter(Boo
 function timestamp(date = new Date()) { const p=n=>String(n).padStart(2,'0');return `${date.getFullYear()}-${p(date.getMonth()+1)}-${p(date.getDate())}-${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`; }
 function evaluateChannelIssues(record, template=null) {
   const tpl=template?normalizeTemplate(template):STANDARD_TEMPLATE;
-  const maxKw=tpl.channels?.keywords?.maxCount??5;
-  const minTgt=tpl.channels?.targets?.minCount??3;
-  const maxTgt=tpl.channels?.targets?.maxCount??5;
+  const maxKw=tpl.channels?.keywords?.maxCount;
+  const minTgt=tpl.channels?.targets?.minCount;
+  const maxTgt=tpl.channels?.targets?.maxCount;
   const keepFormula=arr=>(Array.isArray(arr)?arr:[]).filter(msg=>/含公式/.test(msg));
   const kwIssues=keepFormula(record.channelIssues?.keywords);
   const tgtIssues=keepFormula(record.channelIssues?.targets);
-  if(record.keywords.length>maxKw) kwIssues.push(maxKw===5?'广泛关键词应为1–5个，一行一个；留空则跳过':`关键词应为1–${maxKw}个，一行一个；留空则跳过`);
-  if(record.targets.length&&(record.targets.length<minTgt||record.targets.length>maxTgt)) tgtIssues.push(minTgt===3&&maxTgt===5?'扩展ASIN应为3–5个，一行一个；留空则跳过':`定位ASIN应为${minTgt}–${maxTgt}个，一行一个；留空则跳过`);
+  if(maxKw!==null&&maxKw!==undefined&&record.keywords.length>maxKw) kwIssues.push(maxKw===5?'广泛关键词应为1–5个，一行一个；留空则跳过':`关键词应为1–${maxKw}个，一行一个；留空则跳过`);
+  if(record.targets.length&&((minTgt!==null&&minTgt!==undefined&&record.targets.length<minTgt)||(maxTgt!==null&&maxTgt!==undefined&&record.targets.length>maxTgt))){
+    tgtIssues.push(minTgt===3&&maxTgt===5?'扩展ASIN应为3–5个，一行一个；留空则跳过':`定位ASIN应为${formatTemplateTargetRange(minTgt??null,maxTgt??null)}，一行一个；留空则跳过`);
+  }
   if(record.keywords.some(v=>v.length>80)) kwIssues.push('关键词过长，请核对是否粘贴了整段标题');
   if(new Set(record.keywords.map(v=>v.toLocaleLowerCase())).size!==record.keywords.length) kwIssues.push('关键词重复，请去重');
   if(record.targets.some(v=>!/^[A-Z0-9]{10}$/.test(v))) tgtIssues.push('竞品ASIN格式错误');
@@ -1035,14 +1054,14 @@ function markPreviewEdit(record){record.previewEdited=true;record.editedAt=new D
 function addPreviewKeyword(record,value,template=null){
   requireEditablePreview(record);
   const activeTpl=template||record.activeTemplate||null;
-  const maxKeywords=activeTpl?.channels?.keywords?.maxCount??5;
+  const maxKeywords=activeTpl?activeTpl.channels?.keywords?.maxCount:5;
   if(record.channelIssues?.keywords?.length)throw new Error('请先修正Excel中的关键词格式后重新导入');
   const word=clean(value);
   if(!word)throw new Error('请填写要添加的关键词');
   if(/[\r\n\t]/.test(word))throw new Error('每次添加一个关键词，不要换行或粘贴多个单元格');
   if(word.length>80)throw new Error('关键词不能超过80个字符');
   if(record.keywords.some(v=>previewQuoteKey('keywords',v)===previewQuoteKey('keywords',word)))throw new Error('此关键词已在当前预览中');
-  if(record.keywords.length>=maxKeywords)throw new Error(`当前模板最多${maxKeywords}个关键词，请先剔除不需要的词`);
+  if(maxKeywords!==null&&maxKeywords!==undefined&&record.keywords.length>=maxKeywords)throw new Error(`当前模板最多${maxKeywords}个关键词，请先剔除不需要的词`);
   record.keywords.push(word);markPreviewEdit(record);rebuildPreview(record,activeTpl);return word;
 }
 function removePreviewKeyword(record,index){
@@ -1405,8 +1424,10 @@ function validateCreationItem(item){
   const expectedDefaultBid=Math.floor(computeTemplateFallbackBase(tpl,item.country,chKey).base*100+1e-8)/100;
   if(!clean(g.name)||!validCreationText(g.name)||g.name.length>250||!validCreationText(item.msku)||!sameAmount(g.defaultBid,expectedDefaultBid)||g.products?.length!==1||g.products[0].msku!==item.msku||g.products[0].asin!==item.asin)throw new Error('广告组默认价或主推商品不一致');
   if(!Array.isArray(g.targets)||!g.targets.length)throw new Error('没有选用投放目标');
-  const maxKw=tpl.channels.keywords.maxCount??5,minTgt=tpl.channels.targets.minCount??3,maxTgt=tpl.channels.targets.maxCount??5;
-  if((c.type==='AUTO'&&g.targets.length>4)||(c.type==='BROAD'&&g.targets.length>maxKw)||(c.type==='EXPANDED_ASIN'&&(g.targets.length<minTgt||g.targets.length>maxTgt)))throw new Error('投放目标数量不符合模板要求');
+  const maxKw=tpl.channels.keywords.maxCount,minTgt=tpl.channels.targets.minCount,maxTgt=tpl.channels.targets.maxCount;
+  const kwTooMany=c.type==='BROAD'&&maxKw!==null&&maxKw!==undefined&&g.targets.length>maxKw;
+  const tgtOutOfRange=c.type==='EXPANDED_ASIN'&&((minTgt!==null&&minTgt!==undefined&&g.targets.length<minTgt)||(maxTgt!==null&&maxTgt!==undefined&&g.targets.length>maxTgt));
+  if((c.type==='AUTO'&&g.targets.length>4)||kwTooMany||tgtOutOfRange)throw new Error('投放目标数量不符合模板要求');
   const kwMatch=tpl.channels.keywords.matchType||'BROAD',targetMatch=tpl.channels.targets.matchType||'asinExpandedFrom';
   const seen=new Set();
   for(const t of g.targets){
@@ -2224,16 +2245,16 @@ function openTemplateManagerDialog({shadow,win,templates,activeId,isMaintainer,o
       const fbGen=computeTemplateFallbackBase(draft,code,'auto');
       const fbKw=computeTemplateFallbackBase(draft,code,'keywords');
       const genCtrl=s.fallbackMode==='budget_div'
-        ?unitInput('日预算的 1 /',s.fallbackDivisor,1,v=>{s.fallbackDivisor=v;},{min:2,max:50,'aria-label':`${code}自动与商品定位无建议价比例分母`})
-        :unitInput(cur,s.fallbackFixed,0.05,v=>{s.fallbackFixed=v;},{'aria-label':`${code}自动与商品定位无建议价固定金额`});
+        ?unitInput('日预算 1 /',s.fallbackDivisor,1,v=>{s.fallbackDivisor=v;},{min:2,max:50,'aria-label':`${code}自动与商品定位兜底比例分母`})
+        :unitInput(cur,s.fallbackFixed,0.05,v=>{s.fallbackFixed=v;},{'aria-label':`${code}自动与商品定位兜底固定金额`});
       const kwCtrl=s.fallbackMode==='budget_div'
-        ?unitInput('日预算的 1 /',s.kwFallbackDivisor,1,v=>{s.kwFallbackDivisor=v;},{min:2,max:50,'aria-label':`${code}关键词无建议价比例分母`})
-        :unitInput(cur,s.kwFallbackFixed,0.05,v=>{s.kwFallbackFixed=v;},{'aria-label':`${code}关键词无建议价固定金额`});
+        ?unitInput('日预算 1 /',s.kwFallbackDivisor,1,v=>{s.kwFallbackDivisor=v;},{min:2,max:50,'aria-label':`${code}关键词兜底比例分母`})
+        :unitInput(cur,s.kwFallbackFixed,0.05,v=>{s.kwFallbackFixed=v;},{'aria-label':`${code}关键词兜底固定金额`});
       return el('tr',{},
         el('td',{},el('strong',{},`${code} (${cur})`)),
         el('td',{},unitInput(cur,s.budget,0.5,v=>{s.budget=v;},{'aria-label':`${code}单活动日预算`})),
         el('td',{},unitInput(cur,s.maxBid,0.05,v=>{s.maxBid=v;},{'aria-label':`${code}安全竞价上限`})),
-        el('td',{},selInput(s.fallbackMode,[['budget_div','按日预算比例（日预算 ÷ N）'],['fixed','指定固定金额']],v=>{s.fallbackMode=v;})),
+        el('td',{class:'tpl-mode-cell'},selInput(s.fallbackMode,[['budget_div','预算比例'],['fixed','固定金额']],v=>{s.fallbackMode=v;})),
         el('td',{},genCtrl),
         el('td',{},kwCtrl),
         el('td',{class:'tpl-calc-cell'},`自动/ASIN ${cur} ${(Math.floor(fbGen.base*100+1e-8)/100).toFixed(2)}`,el('br'),`关键词 ${cur} ${(Math.floor(fbKw.base*100+1e-8)/100).toFixed(2)}`)
@@ -2241,9 +2262,9 @@ function openTemplateManagerDialog({shadow,win,templates,activeId,isMaintainer,o
     });
     rightPane.append(el('div',{class:'tpl-sec'},
       el('h3',{},'2. 四站点日预算、安全竞价上限与无建议价兜底出价'),
-      el('p',{class:'tpl-sec-note'},'当亚马逊未返回某目标的「系统建议竞价下限」时，自动采用此处设置的兜底出价；「日预算的 1 / 10」即按单活动日预算除以 10 计算，右侧实时显示实际兜底金额。'),
+      el('p',{class:'tpl-sec-note'},'当亚马逊未返回某目标的「系统建议竞价下限」时，自动采用此处设置的兜底出价；「预算比例」下填 10 即按日预算 ÷ 10 计算，右侧实时显示实际兜底金额。'),
       el('div',{class:'table-wrap'},el('table',{class:'tpl-site-table'},
-        el('thead',{},el('tr',{},['站点','单活动日预算','安全竞价上限','无建议价时的出价方式','无建议价兜底 · 自动 / 商品定位','无建议价兜底 · 关键词','实际兜底出价'].map(h=>el('th',{},h)))),
+        el('thead',{},el('tr',{},['站点','日预算','竞价上限','兜底方式','自动/ASIN兜底','关键词兜底','兜底参考价'].map(h=>el('th',{},h)))),
         el('tbody',{},siteRows)
       ))
     ));
@@ -2265,6 +2286,7 @@ function openTemplateManagerDialog({shadow,win,templates,activeId,isMaintainer,o
     ));
 
     // Section 4: Channels, Match Types, Count Limits & Risk
+    const parseOptCount=raw=>{const s=String(raw??'').trim();if(!s)return null;const n=Number(s);return Number.isFinite(n)?Math.round(n):NaN;};
     rightPane.append(el('div',{class:'tpl-sec'},
       el('h3',{},'4. 渠道开关、匹配方式、投放数量上限、命名后缀与库存门槛'),
       el('div',{class:'tpl-grid'},
@@ -2277,8 +2299,8 @@ function openTemplateManagerDialog({shadow,win,templates,activeId,isMaintainer,o
           el('label',{class:'tpl-chk-label'},el('input',{type:'checkbox',checked:draft.channels.keywords.enabled,disabled:dis,onchange:e=>{draft.channels.keywords.enabled=e.target.checked;render();}}),'开启手动关键词渠道'),
           el('label',{class:'tpl-sub-label'},'匹配方式'),
           selInput(draft.channels.keywords.matchType,Object.entries(TEMPLATE_KW_MATCH_LABELS),v=>{draft.channels.keywords.matchType=v;}),
-          el('label',{class:'tpl-sub-label'},'关键词最多投放数量（1–20 个）'),
-          el('input',{type:'number',min:'1',max:'20',step:'1',value:String(draft.channels.keywords.maxCount),'data-field':'kw-max-count',disabled:dis,onchange:e=>{draft.channels.keywords.maxCount=Math.round(Number(e.target.value));render();}}),
+          el('label',{class:'tpl-sub-label'},'关键词最多投放数量（留空为不限制）'),
+          el('input',{type:'number',min:'1',max:'500',step:'1',placeholder:'不限制',value:draft.channels.keywords.maxCount===null?'':String(draft.channels.keywords.maxCount),'data-field':'kw-max-count',disabled:dis,onchange:e=>{draft.channels.keywords.maxCount=parseOptCount(e.target.value);render();}}),
           el('label',{class:'tpl-sub-label'},'活动命名后缀'),
           textInput(draft.channels.keywords.suffix,v=>{draft.channels.keywords.suffix=v;},{placeholder:'关键词活动后缀'})
         ),
@@ -2286,11 +2308,11 @@ function openTemplateManagerDialog({shadow,win,templates,activeId,isMaintainer,o
           el('label',{class:'tpl-chk-label'},el('input',{type:'checkbox',checked:draft.channels.targets.enabled,disabled:dis,onchange:e=>{draft.channels.targets.enabled=e.target.checked;render();}}),'开启手动商品定位渠道'),
           el('label',{class:'tpl-sub-label'},'定位方式'),
           selInput(draft.channels.targets.matchType,Object.entries(TEMPLATE_TARGET_MATCH_LABELS),v=>{draft.channels.targets.matchType=v;}),
-          el('label',{class:'tpl-sub-label'},'定位 ASIN 数量范围（最少 / 最多，1–20 个）'),
+          el('label',{class:'tpl-sub-label'},'定位 ASIN 数量范围（留空为不限制）'),
           el('div',{class:'tpl-range-row'},
-            el('input',{type:'number',min:'1',max:'20',step:'1',value:String(draft.channels.targets.minCount),'data-field':'target-min-count','aria-label':'定位ASIN最少数量',disabled:dis,onchange:e=>{draft.channels.targets.minCount=Math.round(Number(e.target.value));render();}}),
+            el('input',{type:'number',min:'1',max:'500',step:'1',placeholder:'不限',value:draft.channels.targets.minCount===null?'':String(draft.channels.targets.minCount),'data-field':'target-min-count','aria-label':'定位ASIN最少数量',disabled:dis,onchange:e=>{draft.channels.targets.minCount=parseOptCount(e.target.value);render();}}),
             el('span',{class:'tpl-range-sep'},'至'),
-            el('input',{type:'number',min:'1',max:'20',step:'1',value:String(draft.channels.targets.maxCount),'data-field':'target-max-count','aria-label':'定位ASIN最多数量',disabled:dis,onchange:e=>{draft.channels.targets.maxCount=Math.round(Number(e.target.value));render();}})
+            el('input',{type:'number',min:'1',max:'500',step:'1',placeholder:'不限',value:draft.channels.targets.maxCount===null?'':String(draft.channels.targets.maxCount),'data-field':'target-max-count','aria-label':'定位ASIN最多数量',disabled:dis,onchange:e=>{draft.channels.targets.maxCount=parseOptCount(e.target.value);render();}})
           ),
           el('label',{class:'tpl-sub-label'},'活动命名后缀'),
           textInput(draft.channels.targets.suffix,v=>{draft.channels.targets.suffix=v;},{placeholder:'商品定位活动后缀'})
@@ -2452,9 +2474,14 @@ const TEMPLATE_UI_STYLE=`
 .tpl-unit-input:focus-within{outline:2px solid #9c8be8;outline-offset:1px}
 .tpl-field input:not([type=checkbox]),.tpl-field select,.tpl-field textarea{width:100%;padding:5px 7px;font-size:12px;border:1px solid #d7d4eb;border-radius:6px;background:#fff;color:var(--ads-ink,#262641)}
 .tpl-field input:disabled,.tpl-field select:disabled,.tpl-field textarea:disabled{background:#f5f4fa;color:#5e5a78;border-color:#e6e3f0;cursor:not-allowed}
-.tpl-site-table input,.tpl-site-table select{width:100%;padding:4px 6px;font-size:11.5px;border:1px solid #d7d4eb;border-radius:5px}
+.tpl-site-table input,.tpl-site-table select{width:100%;padding:4px 5px;font-size:11.5px;border:1px solid #d7d4eb;border-radius:5px}
 .tpl-site-table input:disabled,.tpl-site-table select:disabled{background:#f5f4fa;color:#5e5a78;border-color:#e6e3f0}
 .tpl-site-table th,.tpl-site-table td{padding:5px 6px;font-size:11.5px}
+.tpl-site-table th{white-space:nowrap}
+.tpl-site-table td:first-child{min-width:72px;width:76px;white-space:nowrap}
+.tpl-site-table th:nth-child(2),.tpl-site-table td:nth-child(2){min-width:86px}
+.tpl-site-table .tpl-mode-cell{min-width:92px;width:96px}
+.tpl-site-table .tpl-mode-cell select{min-width:84px}
 .tpl-calc-cell{white-space:nowrap;font-size:11px;color:#544696;font-weight:600}
 .tpl-import-body{padding:16px 18px}
 .tpl-dropzone{border:2px dashed #c2b7e8;border-radius:11px;background:#f8f6fe;padding:24px 18px;text-align:center;cursor:pointer;transition:background .15s,border-color .15s}
@@ -2951,7 +2978,8 @@ function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     const targetMatch=tpl.channels.targets.matchType||'asinExpandedFrom';
     const kwMatchShort={BROAD:'广泛',PHRASE:'词组',EXACT:'精准'}[kwMatch]||'广泛';
     const targetShort=targetMatch==='asinSameAs'?'精准ASIN':'仅扩展';
-    const label={auto:`自动 · 已选 ${chosen.length}/4 类`,keywords:`关键词 · ${kwMatchShort} ${chosen.length}/${tpl.channels.keywords.maxCount}`,targets:`商品 · ${targetShort} ${chosen.length}/${tpl.channels.targets.maxCount}`}[key];
+    const kwMax=tpl.channels.keywords.maxCount,tgtMin=tpl.channels.targets.minCount,tgtMax=tpl.channels.targets.maxCount;
+    const label={auto:`自动 · 已选 ${chosen.length}/4 类`,keywords:`关键词 · ${kwMatchShort} ${kwMax===null?`${chosen.length} 个`:`${chosen.length}/${kwMax}`}`,targets:`商品 · ${targetShort} ${tgtMax===null?`${chosen.length} 个`:`${chosen.length}/${tgtMax}`}`}[key];
     const number={auto:'01',keywords:'02',targets:'03'}[key];
     const section=el('section',{class:'campaign','data-channel':key},el('div',{class:'campaign-heading'},el('h3',{},el('span',{class:'campaign-number'},number),el('span',{},label)),el('span',{class:'budget'},c?`日预算 ${money(c.budget,c.currency)}`:'未纳入活动预算')));
     if(g)section.append(el('dl',{class:'names'},el('dt',{},'活动'),el('dd',{},c.name),el('dt',{},'广告组'),el('dd',{},g.name)));
@@ -2983,11 +3011,11 @@ function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     if(rows.length){const t=table(headers,rows);t.classList.add('target-table');[...t.querySelectorAll('tbody tr')].forEach((row,i)=>{row.dataset.quoteValue=values[i];});section.append(t);}
     if(key==='keywords'){
       section.append(el('form',{class:'keyword-editor',onsubmit:e=>{e.preventDefault();addKeyword(r);}},el('input',{id:'keyword-input',type:'text',value:r.keywordDraft||'',maxlength:80,placeholder:`输入一个${kwMatchShort}关键词`,'aria-label':`新增${kwMatchShort}关键词`,'data-static-disabled':!!inputErrors,disabled:state.running||!!inputErrors,oninput:e=>{r.keywordDraft=e.target.value;void persistPreview();}}),el('button',{class:'add-keyword',type:'submit','data-static-disabled':!!inputErrors,disabled:state.running||!!inputErrors},'添加并获取建议价')));
-      section.append(el('small',{class:'muted'},`最多${tpl.channels.keywords.maxCount}个；全部剔除时不生成关键词活动。新增词取得建议价后纳入预览。`));
+      section.append(el('small',{class:'muted'},`${kwMax===null?'不限制数量':`最多${kwMax}个`}；全部剔除时不生成关键词活动。新增词取得建议价后纳入预览。`));
       if(r.editError)section.append(el('p',{class:'edit-error',role:'alert'},r.editError));
     }
     if(key==='auto')section.append(el('small',{class:'muted'},'只生成勾选的自动投放目标；全部取消时不生成自动活动。'));
-    if(key==='targets')section.append(el('small',{class:'muted'},`当前模板要求定位ASIN为 ${tpl.channels.targets.minCount}–${tpl.channels.targets.maxCount} 个；留空时不生成商品投放活动。`));
+    if(key==='targets')section.append(el('small',{class:'muted'},`当前模板定位ASIN数量：${formatTemplateTargetRange(tgtMin,tgtMax)}；留空时不生成商品投放活动。`));
     return section;
   }
   function renderDetail(){
