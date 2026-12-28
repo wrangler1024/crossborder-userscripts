@@ -12,7 +12,9 @@ const TPL_ICON_PATHS={
   sync:'<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
   plus:'<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
   shield:'<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/>',
-  alert:'<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>'
+  alert:'<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+  maximize:'<rect x="3.5" y="3.5" width="17" height="17" rx="2"/>',
+  restore:'<rect x="3.5" y="7.5" width="13" height="13" rx="1.8"/><path d="M8 7.5V5.3c0-1 .8-1.8 1.8-1.8h9.2c1 0 1.8.8 1.8 1.8v9.2c0 1-.8 1.8-1.8 1.8h-2.5"/>'
 };
 
 export function createTemplateIcon(doc,name,size=14){
@@ -379,13 +381,22 @@ export function openTemplateManagerDialog({shadow,win,templates,activeId,isMaint
     }
   }
 
+  let maximized=false;
+  const maxBtn=el('button',{type:'button',class:'tpl-head-winbtn','data-act':'tpl-toggle-max','aria-pressed':'false',title:'最大化窗口','aria-label':'最大化窗口',onclick:()=>{
+    maximized=!maximized;
+    dialog.classList.toggle('is-maximized',maximized);
+    maxBtn.setAttribute('aria-pressed',String(maximized));
+    const tip=maximized?'还原窗口':'最大化窗口';
+    maxBtn.title=tip;maxBtn.setAttribute('aria-label',tip);
+    maxBtn.replaceChildren(createTemplateIcon(doc,maximized?'restore':'maximize',14));
+  }},createTemplateIcon(doc,'maximize',14));
   const dialog=el('dialog',{class:'tpl-dialog','aria-label':'广告参数模板治理中心'},
     el('div',{class:'tpl-dialog-head'},
       el('div',{},
         el('h2',{},isMaintainer?'广告参数模板 · 主管治理与导出':'广告参数模板 · 参数详情（只读）'),
         el('small',{},isMaintainer?'主管可复制标准模板新建策略、校验平台红线并导出 .json 模板文件发群或提交仓库':'参数由主管维护，可查看规则差异或导入主管发来的模板文件')
       ),
-      el('button',{type:'button',class:'tpl-head-close',onclick:close},'关闭')
+      el('div',{class:'tpl-head-actions'},maxBtn,el('button',{type:'button',class:'tpl-head-close',onclick:close},'关闭'))
     ),
     el('div',{class:'tpl-dialog-body tpl-mgr-body'},el('div',{class:'tpl-mgr-left'},leftActions,leftList),rightPane),
     el('div',{class:'tpl-dialog-foot'},footLeft,footRight)
@@ -424,11 +435,16 @@ export const TEMPLATE_UI_STYLE=`
 .tpl-danger-btn:hover:not(:disabled){background:#fff0ee}
 .tpl-dialog{width:min(1100px,calc(100vw - 36px));max-height:calc(100vh - 40px);padding:0;border:1px solid #d6ceea;border-radius:14px;background:#fff;color:var(--ads-ink,#262641);box-shadow:0 24px 72px #14102b66;overflow:hidden}
 .tpl-dialog[open]{display:flex;flex-direction:column}
+.tpl-dialog.is-maximized{width:100vw;height:100vh;max-width:100vw;max-height:100vh;margin:0;border-radius:0;border:none;box-shadow:none}
+.tpl-dialog.is-maximized .tpl-mgr-body{height:auto;flex:1}
 .tpl-import-dialog{width:min(640px,calc(100vw - 36px))}
 .tpl-dialog::backdrop{background:#201b3c99;backdrop-filter:blur(2px)}
 .tpl-dialog-head{padding:13px 18px;background:linear-gradient(115deg,#1d2247,#342862);color:#fff;display:flex;justify-content:space-between;align-items:center;gap:12px}
 .tpl-dialog-head h2{margin:0;font-size:15.5px;color:#fff}
 .tpl-dialog-head small{display:block;color:#ccc8ea;font-size:11px;margin-top:2px}
+.tpl-head-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.tpl-head-winbtn{border:1px solid #a8a0ce70;color:#f5f2ff;background:#a99cdd14;width:30px;height:30px;padding:0;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+.tpl-head-winbtn:hover{background:#a99cdd2c}
 .tpl-head-close{border-color:#a8a0ce70;color:#f5f2ff;background:#a99cdd14;padding:5px 10px;font-size:12px}
 .tpl-head-close:hover{background:#a99cdd2c}
 .tpl-dialog-body{min-height:0;flex:1;overflow:auto}

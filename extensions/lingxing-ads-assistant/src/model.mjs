@@ -1,7 +1,7 @@
 import {DETAIL_PARAMETERS} from './template-spec.mjs';
 import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_TARGET_MATCH_LABELS,normalizeTemplate,computeTemplateFallbackBase,templateSnapshotOf} from './templates.mjs';
 export const MODEL_VERSION = 'sop-20261110-preview-v4';
-export const APP_VERSION = '0.11.1';
+export const APP_VERSION = '0.11.2';
 export const MIN_ACTIVE_STOCK=10;
 export const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
 export function assertCreationStock(stock,state,minEnableStock=MIN_ACTIVE_STOCK){

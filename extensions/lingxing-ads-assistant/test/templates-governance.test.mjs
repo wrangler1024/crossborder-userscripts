@@ -360,3 +360,73 @@ test('自定义模板可配置关键词上限与定位ASIN数量范围，并与E
   assert.equal(wideRows[0].channelIssues.keywords.length,1);
   assert.equal(wideRows[0].channelIssues.targets.length,1);
 });
+
+test('主窗口与模板治理弹窗均支持最大化/还原，并记忆主窗口最大化偏好',async()=>{
+  const runtime=await fs.readFile(new URL('../../../scripts/lingxing-ads-assistant/lingxing-ads-assistant.runtime.js',import.meta.url),'utf8');
+  const user=await fs.readFile(new URL('../../../scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js',import.meta.url),'utf8');
+  const db=new IDBFactory();
+  const sharedStorage=new Map();
+  let tail=Promise.resolve();
+  const locks={request:(_n,_o,fn)=>{const task=tail.then(fn);tail=task.catch(()=>{});return task;}};
+
+  function openWindow(){
+    const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'https://ads.lingxing.com/amazon/list-sp',runScripts:'outside-only',pretendToBeVisual:true});
+    const w=dom.window;
+    Object.defineProperty(w,'crypto',{value:webcrypto});
+    Object.defineProperty(w,'localStorage',{value:{getItem:k=>sharedStorage.has(k)?sharedStorage.get(k):null,setItem:(k,v)=>sharedStorage.set(k,String(v))}});
+    Object.assign(w,{unsafeWindow:w,TextEncoder,indexedDB:db,structuredClone,GM_registerMenuCommand:()=>{}});
+    Object.defineProperty(w.navigator,'locks',{value:locks});
+    w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+    w.HTMLDialogElement.prototype.close=function(){this.open=false;};
+    installMockERP(w,{stock:20});
+    w.eval(runtime);w.eval(user);
+    return {dom,w};
+  }
+
+  const first=openWindow();
+  try{
+    await waitFor(()=>first.w.document.getElementById('lingxing-ad-preview-assistant'));
+    const s=first.w.document.getElementById('lingxing-ad-preview-assistant').shadowRoot;
+    s.querySelector('.dock-handle').click();
+    const panel=s.querySelector('.panel');
+    const maxBtn=s.querySelector('#toggle-maximize');
+    assert.ok(maxBtn);
+    assert.equal(panel.classList.contains('is-maximized'),false);
+    assert.equal(maxBtn.getAttribute('aria-pressed'),'false');
+    assert.equal(maxBtn.title,'最大化窗口');
+
+    // Maximize main panel
+    maxBtn.click();
+    assert.equal(panel.classList.contains('is-maximized'),true);
+    assert.equal(maxBtn.getAttribute('aria-pressed'),'true');
+    assert.equal(maxBtn.title,'还原窗口');
+    assert.equal(sharedStorage.get('lx_ads_assistant_maximized'),'1');
+
+    // Open template manager dialog and toggle its maximize button
+    s.querySelector('#tpl-open-mgr').click();
+    const dlg=s.querySelector('.tpl-dialog');
+    const dlgMax=dlg.querySelector('[data-act="tpl-toggle-max"]');
+    assert.ok(dlgMax);
+    assert.equal(dlg.classList.contains('is-maximized'),false);
+    dlgMax.click();
+    assert.equal(dlg.classList.contains('is-maximized'),true);
+    assert.equal(dlgMax.getAttribute('aria-pressed'),'true');
+    assert.equal(dlgMax.title,'还原窗口');
+    dlgMax.click();
+    assert.equal(dlg.classList.contains('is-maximized'),false);
+    dlg.querySelector('.tpl-head-close').click();
+  }finally{first.dom.window.close();}
+
+  // Reopen window -> remembers maximized state
+  const second=openWindow();
+  try{
+    await waitFor(()=>second.w.document.getElementById('lingxing-ad-preview-assistant'));
+    const s2=second.w.document.getElementById('lingxing-ad-preview-assistant').shadowRoot;
+    assert.equal(s2.querySelector('.panel').classList.contains('is-maximized'),true);
+    assert.equal(s2.querySelector('#toggle-maximize').getAttribute('aria-pressed'),'true');
+    // Restore and persist '0'
+    s2.querySelector('#toggle-maximize').click();
+    assert.equal(s2.querySelector('.panel').classList.contains('is-maximized'),false);
+    assert.equal(sharedStorage.get('lx_ads_assistant_maximized'),'0');
+  }finally{second.dom.window.close();}
+});
