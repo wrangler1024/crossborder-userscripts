@@ -10,7 +10,8 @@ function repeatedPreviewValues(values,normalize){
   return [...counts.values()].filter(item=>item.count>1).map(item=>`${item.value}（${item.count}次）`).slice(0,5).join('、');
 }
 export function previewAvailability(record){
-  const inputs=channelInputs(record),selected=inputs.filter(c=>c.status!=='skipped');
+  const inputs=channelInputs(record);
+  const selected=inputs.filter(c=>c.status!=='skipped'&&record.plan?.channels?.find(p=>p.key===c.key)?.status!=='skipped');
   const plan=finalPreviewPlans([record])[0];
   const generated=selected.filter(input=>plan?.campaigns.some(c=>c.type===VALIDATION_TYPES[input.key]));
   const globalReason=[...(record.issues||[]),record.error].filter(Boolean).join('；');

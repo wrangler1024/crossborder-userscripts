@@ -1,12 +1,14 @@
 import {DETAIL_PARAMETERS} from './template-spec.mjs';
+import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_TARGET_MATCH_LABELS,normalizeTemplate,computeTemplateFallbackBase,templateSnapshotOf} from './templates.mjs';
 export const MODEL_VERSION = 'sop-20261110-preview-v4';
-export const APP_VERSION = '0.10.1';
+export const APP_VERSION = '0.11.0';
 export const MIN_ACTIVE_STOCK=10;
 export const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
-export function assertCreationStock(stock,state){
+export function assertCreationStock(stock,state,minEnableStock=MIN_ACTIVE_STOCK){
   if(!['paused','enabled'].includes(state))throw new Error('请选择有效创建状态');
   if(!validSellableStock(stock))throw new Error('未取得有效可售库存');
-  if(state==='enabled'&&stock<MIN_ACTIVE_STOCK)throw new Error(`当前可售库存${stock}，不足${MIN_ACTIVE_STOCK}；仅可创建暂停活动，到货后请手动启用`);
+  const minStock=Number.isInteger(minEnableStock)&&minEnableStock>0?minEnableStock:MIN_ACTIVE_STOCK;
+  if(state==='enabled'&&stock<minStock)throw new Error(`当前可售库存${stock}，不足${minStock}；仅可创建暂停活动，到货后请手动启用`);
 }
 export const SITES = Object.freeze({
   CA:{currency:'CAD',budget:4,maxBid:.65},
@@ -22,11 +24,18 @@ export const highBidTargetKey=(channelKey,value)=>`${channelKey}:${channelKey===
 export function isHighBidAllowed(record,channelKey,value){
   return Array.isArray(record?.highBidConfirmed)&&record.highBidConfirmed.includes(highBidTargetKey(channelKey,value));
 }
-export function bidOptionsFor(siteCountry,channelKey,value,record=null){
-  const config=SITES[siteCountry];
-  const multiplier=channelKey==='auto'?(AUTO_BID_MULTIPLIERS[value]??.9):.9;
-  const fallbackMultiplier=channelKey==='auto'?(AUTO_FALLBACK_MULTIPLIERS[value]??1):1;
-  return {multiplier,fallbackMultiplier,maxBid:config?.maxBid??null,allowHighBid:isHighBidAllowed(record,channelKey,value)};
+export function bidOptionsFor(siteCountry,channelKey,value,record=null,template=null){
+  const tpl=template?normalizeTemplate(template):null;
+  const config=tpl?tpl.sites?.[siteCountry]:SITES[siteCountry];
+  const isLooseComp=channelKey==='auto'&&(value==='LOOSE_MATCH'||value==='COMPLEMENTS');
+  const multiplier=tpl
+    ?(channelKey==='auto'?(isLooseComp?tpl.bidRules.autoLooseCompMult:tpl.bidRules.autoCloseSubMult):channelKey==='keywords'?tpl.bidRules.keywordMult:tpl.bidRules.targetMult)
+    :(channelKey==='auto'?(AUTO_BID_MULTIPLIERS[value]??.9):.9);
+  const fallbackMultiplier=tpl
+    ?(isLooseComp?tpl.bidRules.autoLooseCompFallbackMult:1)
+    :(channelKey==='auto'?(AUTO_FALLBACK_MULTIPLIERS[value]??1):1);
+  const fb=tpl&&config?computeTemplateFallbackBase(tpl,siteCountry,channelKey):null;
+  return {multiplier,fallbackMultiplier,fallbackBase:fb?fb.base:null,fallbackLabel:fb?fb.label:null,maxBid:config?.maxBid??null,allowHighBid:isHighBidAllowed(record,channelKey,value)};
 }
 export const HEADERS = ['店铺','主推MSKU','主推ASIN','广泛关键词','扩展ASIN'];
 const ALIASES = {site:['店铺','店铺名称','SITE'],msku:['主推MSKU','MSKU'],asin:['主推ASIN','ASIN'],keywords:['广泛关键词','KEYWORDS'],targets:['扩展ASIN','TARGET_ASIN','TARGET_ASINS'],parent:['父产品标识','父ASIN','PARENT_ASIN']};
@@ -147,12 +156,13 @@ export function validateProduct(record, profile, products) {
   const product={asin:p.asin,msku:p.sku,title:clean(p.title),image:clean(p.img),stock,status:'在售',parent,stockSource:'领星广告选品页可售库存（FBA）',eligibility:'未核实',existingAds,siblingAds,localSku,cgPrice,costKnown:hasLocalSkuKey||hasCgPriceKey};
   return product;
 }
-export function calculateBid(suggestion, budget, {multiplier=.9, fallbackMultiplier=1, maxBid=null, allowHighBid=false}={}) {
+export function calculateBid(suggestion, budget, {multiplier=.9, fallbackMultiplier=1, fallbackBase=null, fallbackLabel=null, maxBid=null, allowHighBid=false}={}) {
   if(!suggestion||suggestion.status==='error') throw new Error(suggestion?.message||'建议竞价读取失败');
   if(suggestion.status!=='none'&&suggestion.status!=='available') throw new Error('建议竞价状态不可识别');
   if(suggestion.status==='available'&&(!(suggestion.lower>0)||!Number.isFinite(suggestion.lower))) throw new Error('建议下限无效');
   const fallback=suggestion.status==='none';const lower=fallback?null:suggestion.lower;
-  const raw=fallback?Number(((budget/10)*fallbackMultiplier).toFixed(8)):Number((lower*multiplier).toFixed(8));
+  const base=(typeof fallbackBase==='number'&&Number.isFinite(fallbackBase)&&fallbackBase>0)?fallbackBase:(budget/10);
+  const raw=fallback?Number((base*fallbackMultiplier).toFixed(8)):Number((lower*multiplier).toFixed(8));
   const uncappedBid=Math.floor(raw*100+1e-8)/100;
   if(!(uncappedBid>0)) throw new Error('计算结果低于两位小数精度，请人工核对平台最低竞价');
   const cap=(typeof maxBid==='number'&&Number.isFinite(maxBid)&&maxBid>0)?Math.floor(maxBid*100+1e-8)/100:null;
@@ -161,13 +171,14 @@ export function calculateBid(suggestion, budget, {multiplier=.9, fallbackMultipl
   const highBidAllowed=exceedsCap&&!!allowHighBid;
   const bid=capped?cap:uncappedBid;
   const pct=Math.round(multiplier*100),fbPct=Math.round(fallbackMultiplier*100);
+  const fbText=fallbackLabel||'日预算÷10';
   const rule=capped
     ?`超出安全上限${cap.toFixed(2)}，已默认封顶（原算${uncappedBid.toFixed(2)}）`
     :highBidAllowed
       ?`已勾选放行高价（高于安全上限${cap.toFixed(2)}）`
       :fallback
-        ?(fbPct<100?`备用价×${fbPct}%（宽泛/关联梯度）`:'日预算÷10')
-        :(pct<90?`建议下限×${pct}%（宽泛/关联梯度）`:'建议下限×90%（向下保留两位）');
+        ?(fbPct<100?`${fbText==='日预算÷10'?'备用价':fbText}×${fbPct}%（宽泛/关联梯度）`:fbText)
+        :(pct<90?`建议下限×${pct}%（宽泛/关联梯度）`:pct===90?'建议下限×90%（向下保留两位）':`建议下限×${pct}%（向下保留两位）`);
   return {lower,raw,uncappedBid,bid,maxBid:cap,capped,exceedsCap,highBidAllowed,multiplier,fallbackMultiplier,fallback,source:suggestion.source||'',note:suggestion.note||'',quotedAt:suggestion.quotedAt||null,rule};
 }
 export function expressionKey(e) { return `${e.type}:${clean(e.value).toLowerCase()}`; }
@@ -193,56 +204,89 @@ export function parseNewGroupRecommendations(response, requested) {
     return {status:'available',lower:nums[0],source:'新广告组建议',note:''};
   });
 }
-export function parseExpandedRecommendations(response, targets) {
+export function parseExpandedRecommendations(response, targets, matchType='asinExpandedFrom') {
   if(!Array.isArray(response?.data)) throw new Error('扩展商品建议响应结构变化');
+  const exact=matchType==='asinSameAs';
+  const kindLabel=exact?'精准':'扩展';
   return targets.map(asin=>{
     const matches=response.data.filter(x=>x.asin===asin);
     if(matches.length>1) throw new Error('扩展商品建议记录重复');
     const item=matches[0];
-    if(!item) return {status:'none',source:'新商品扩展推荐池',note:'当前推荐池未返回此ASIN的扩展区间，使用备用价；不代表全平台没有建议'};
+    if(!item) return {status:'none',source:`新商品${kindLabel}推荐池`,note:`当前推荐池未返回此ASIN的${kindLabel}区间，使用备用价；不代表全平台没有建议`};
     if(!Array.isArray(item.suggests)) throw new Error('扩展商品建议明细缺失');
-    const suggestions=item.suggests.filter(s=>Array.isArray(s.expression)&&s.expression.length===1&&s.expression[0].type==='asinExpandedFrom'&&s.expression[0].value===asin);
+    const suggestions=item.suggests.filter(s=>Array.isArray(s.expression)&&s.expression.length===1&&s.expression[0].type===matchType&&s.expression[0].value===asin);
     if(suggestions.length>1) throw new Error('扩展商品建议区间不唯一');
-    if(!suggestions.length) return {status:'none',source:'新商品扩展推荐池',note:'未返回本ASIN的扩展区间，不借用精准建议价'};
+    if(!suggestions.length) return {status:'none',source:`新商品${kindLabel}推荐池`,note:exact?'未返回本ASIN的精准区间，不借用扩展建议价':'未返回本ASIN的扩展区间，不借用精准建议价'};
     const s=suggestions[0];if(s.code!=='SUCCESS') throw new Error(`扩展建议返回异常：${s.code||'未知'}`);
     const lower=s.suggestedBid?.rangeStart;
-    if(lower===0||lower===null) return {status:'none',source:'新商品扩展推荐池',note:'扩展区间下限为空或零'};
+    if(lower===0||lower===null) return {status:'none',source:`新商品${kindLabel}推荐池`,note:`${kindLabel}区间下限为空或零`};
     if(typeof lower!=='number'||!Number.isFinite(lower)||lower<=0) throw new Error('扩展建议下限格式异常');
-    return {status:'available',lower,source:'新商品扩展推荐池',note:''};
+    return {status:'available',lower,source:`新商品${kindLabel}推荐池`,note:''};
   });
 }
-export function buildPlan(record, profile, product, suggestions, batchTime, fetchedAt=new Date().toISOString()) {
-  const config=SITES[profile.country];if(!config) throw new Error('不支持的站点');
+export function buildPlan(record, profile, product, suggestions, batchTime, fetchedAt=new Date().toISOString(), template=null) {
+  const siteBase=SITES[profile.country];if(!siteBase) throw new Error('不支持的站点');
   if(record.issues?.length) throw new Error(record.issues.join('；'));
-  const makeTarget=(channelKey,type,value,label,s)=>({type,value,label,state:'enabled',...calculateBid(s,config.budget,bidOptionsFor(profile.country,channelKey,channelKey==='auto'?type:value,record))});
+  const tpl=template?normalizeTemplate(template):STANDARD_TEMPLATE;
+  const isCustomTpl=tpl.id!==STANDARD_TEMPLATE_ID;
+  const siteCfg=tpl.sites[profile.country]||siteBase;
+  const budget=siteCfg.budget,maxBid=siteCfg.maxBid,currency=siteBase.currency;
+  const minEnableStock=tpl.risk?.minEnableStock??MIN_ACTIVE_STOCK;
+  const kwMatch=tpl.channels.keywords.matchType||'BROAD';
+  const targetMatch=tpl.channels.targets.matchType||'asinExpandedFrom';
+  const targetLabelSuffix=targetMatch==='asinSameAs'?' · 精准':' · 扩展';
+  const makeTarget=(channelKey,type,value,label,s)=>({type,value,label,state:'enabled',...calculateBid(s,budget,bidOptionsFor(profile.country,channelKey,channelKey==='auto'?type:value,record,tpl))});
   const campaigns=[],channels=[];
   let cappedCount=0,allowedHighCount=0;
   for(const input of channelInputs(record)) {
     const channel={...input};channels.push(channel);
     if(channel.status!=='pending')continue;
+    if(!tpl.channels[channel.key]?.enabled){
+      channel.status='skipped';channel.reason=`当前模板已关闭${channel.label}，跳过对应活动`;continue;
+    }
     try {
       if(suggestions.errors?.[channel.key])throw new Error(suggestions.errors[channel.key]);
       const quotes=suggestions[channel.key];
       if(!Array.isArray(quotes)||quotes.length!==channel.count)throw new Error('建议竞价与目标数量不一致');
-      let suffix,group,targets;
-      if(channel.key==='auto'){suffix=group='自动';targets=selectedAutoTypes(record).map((type,i)=>makeTarget('auto',type,'',AUTO_LABELS[AUTO_TYPES.indexOf(type)],quotes[i]));}
-      else if(channel.key==='keywords'){suffix='手动-关键词';group='手动-关键词-BROAD';targets=record.keywords.map((value,i)=>makeTarget('keywords','BROAD',value,value,quotes[i]));}
-      else {suffix='手动-商品投放';group='手动-商品投放-ASIN';targets=record.targets.map((value,i)=>makeTarget('targets','asinExpandedFrom',value,value+' · 扩展',quotes[i]));}
+      let suffix,group,targets,defaultBid;
+      if(channel.key==='auto'){
+        suffix=group=tpl.channels.auto.suffix||'自动';
+        targets=selectedAutoTypes(record).map((type,i)=>makeTarget('auto',type,'',AUTO_LABELS[AUTO_TYPES.indexOf(type)],quotes[i]));
+        defaultBid=Math.floor(computeTemplateFallbackBase(tpl,profile.country,'auto').base*100+1e-8)/100;
+      }else if(channel.key==='keywords'){
+        suffix=tpl.channels.keywords.suffix||'手动-关键词';
+        group=`${suffix}-${kwMatch}`;
+        targets=record.keywords.map((value,i)=>makeTarget('keywords',kwMatch,value,value,quotes[i]));
+        defaultBid=Math.floor(computeTemplateFallbackBase(tpl,profile.country,'keywords').base*100+1e-8)/100;
+      }else {
+        suffix=tpl.channels.targets.suffix||'手动-商品投放';
+        group=targetMatch==='asinSameAs'?`${suffix}-精准ASIN`:`${suffix}-ASIN`;
+        targets=record.targets.map((value,i)=>makeTarget('targets',targetMatch,value,value+targetLabelSuffix,quotes[i]));
+        defaultBid=Math.floor(computeTemplateFallbackBase(tpl,profile.country,'targets').base*100+1e-8)/100;
+      }
       cappedCount+=targets.filter(t=>t.capped).length;
       allowedHighCount+=targets.filter(t=>t.highBidAllowed).length;
       const name=`${record.msku}-${suffix}-${batchTime}`,groupName=`${record.msku}-${group}-${batchTime}`;
       if(name.length>250||groupName.length>250)throw new Error('生成的活动/组名称超过250字符');
-      campaigns.push({type:channel.type,name,budget:config.budget,currency:config.currency,bidding:'动态竞价-只降低',placements:{top:0,rest:0,product:0},audienceAdjustment:0,groups:[{name:groupName,defaultBid:config.budget/10,products:[{msku:record.msku,asin:record.asin}],targets}]});
+      campaigns.push({
+        type:channel.type,name,budget,currency,
+        bidding:TEMPLATE_STRATEGY_LABELS[tpl.strategy]||'动态竞价-只降低',
+        strategyCode:tpl.strategy,
+        placements:{top:Number(tpl.placements.top)||0,rest:Number(tpl.placements.rest)||0,product:Number(tpl.placements.product)||0},
+        audienceAdjustment:0,
+        groups:[{name:groupName,defaultBid,matchType:channel.key==='keywords'?kwMatch:channel.key==='targets'?targetMatch:'AUTO',products:[{msku:record.msku,asin:record.asin}],targets}]
+      });
       channel.status='ready';channel.reason='';
     }catch(error){channel.status='blocked';channel.reason=error.message;}
   }
   const extraWarnings=[];
-  if(cappedCount)extraWarnings.push(`有${cappedCount}个目标原算竞价超过本站安全上限（${config.currency} ${config.maxBid.toFixed(2)}），已默认封顶；如需按原价投放请在预览勾选「放行高价」`);
-  if(allowedHighCount)extraWarnings.push(`有${allowedHighCount}个目标已勾选放行高于安全上限（${config.currency} ${config.maxBid.toFixed(2)}）的竞价，请确认首轮预算消耗风险`);
+  if(cappedCount)extraWarnings.push(`有${cappedCount}个目标原算竞价超过本站安全上限（${currency} ${maxBid.toFixed(2)}），已默认封顶；如需按原价投放请在预览勾选「放行高价」`);
+  if(allowedHighCount)extraWarnings.push(`有${allowedHighCount}个目标已勾选放行高于安全上限（${currency} ${maxBid.toFixed(2)}）的竞价，请确认首轮预算消耗风险`);
   if(product.existingAds===true)extraWarnings.push('该主推MSKU在领星已有广告记录，请核对是否重复建投');
   if(Array.isArray(product.siblingAds)&&product.siblingAds.length)extraWarnings.push(`同父体（${product.parent}）已有在投子体：${product.siblingAds.join('、')}，请核对“一父一主推”规则`);
   if(product.costKnown&&(product.localSku===''||(product.cgPrice!==null&&product.cgPrice<=0)))extraWarnings.push('领星检测到该商品未配对本地SKU或采购价(cg_price)为0，请开投前补齐以保证毛利率核算准确');
-  return {model:MODEL_VERSION,previewOnly:true,sheet:record.sheet,row:record.row,shop:profile.alias,profileId:profile.profile_id,country:profile.country,currency:config.currency,product,campaigns,channels,effectiveParameters:{mode:'首轮默认模型',dailyBudget:config.budget,defaultBid:config.budget/10,maxBid:config.maxBid,minStock:0,minEnableStock:MIN_ACTIVE_STOCK,creationState:product.stock<MIN_ACTIVE_STOCK?'paused_only':'paused_or_enabled',bidRule:`紧密/同类/手动下限×90%，宽泛/关联下限×75%，安全上限${config.currency} ${config.maxBid.toFixed(2)}`,state:'仅预览'},fetchedAt,batchTime,warnings:[...record.warnings,...extraWarnings,...(product.stock<MIN_ACTIVE_STOCK?[`当前可售库存${product.stock}：仅可创建暂停活动，到货后请手动启用`]:[]),'创建前将重新核对库存、广告资格和同名活动',...(!product.parent?['接口未返回父子关系，请核对同父只选一个主推子体']:[])]};
+  const templateSnap=isCustomTpl?templateSnapshotOf(tpl):null;
+  return {model:MODEL_VERSION,previewOnly:true,sheet:record.sheet,row:record.row,shop:profile.alias,profileId:profile.profile_id,country:profile.country,currency,product,campaigns,channels,template:templateSnap,templateId:tpl.id,effectiveParameters:{mode:isCustomTpl?`${tpl.name} (${tpl.version})`:'首轮默认模型',dailyBudget:budget,defaultBid:Math.floor(computeTemplateFallbackBase(tpl,profile.country,'auto').base*100+1e-8)/100,maxBid,minStock:0,minEnableStock,creationState:product.stock<minEnableStock?'paused_only':'paused_or_enabled',bidRule:`紧密/同类×${Math.round(tpl.bidRules.autoCloseSubMult*100)}%，宽泛/关联×${Math.round(tpl.bidRules.autoLooseCompMult*100)}%，关键词×${Math.round(tpl.bidRules.keywordMult*100)}%，安全上限${currency} ${maxBid.toFixed(2)}`,state:'仅预览'},fetchedAt,batchTime,warnings:[...record.warnings,...extraWarnings,...(product.stock<minEnableStock?[`当前可售库存${product.stock}：仅可创建暂停活动，到货后请手动启用`]:[]),'创建前将重新核对库存、广告资格和同名活动',...(!product.parent?['接口未返回父子关系，请核对同父只选一个主推子体']:[])]};
 }
 export function totals(plans) {
   const sum={};for(const p of plans) {const s=sum[p.currency]??={products:0,campaigns:0,dailyBudget:0};s.products++;s.campaigns+=p.campaigns.length;s.dailyBudget+=p.campaigns.reduce((n,c)=>n+c.budget,0);}return sum;

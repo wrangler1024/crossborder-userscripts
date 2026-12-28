@@ -1,4 +1,5 @@
 import {country,clean,parseNewGroupRecommendations,parseExpandedRecommendations,AUTO_TYPES,channelInputs,selectedAutoTypes} from './model.mjs';
+import {TEMPLATE_KW_BID_EXPR,TEMPLATE_API_STRATEGIES,hashMaintainerUid} from './templates.mjs';
 export const ORIGIN='https://gw.lingxingerp.com';
 export const ENDPOINTS={profiles:'/pb-newad-web/v2/common/common_list/common_list/get_profile_list',permissions:'/pb-newad-web/v2/common/common_list/common_list/get_ad_rule',products:'/pb-newad-web/v2/ad_report/core/store/products',bids:'/pb-newad-web/v2/ad_report/core/api/handle',expanded:'/pb-newad-web/v2/ad_report/core/api/target_products_asin_recommendations'};
 const HEADER_NAMES=new Set(['accept-language','ak-origin','auth-token','x-ak-company-id','x-ak-env-key','x-ak-uid','x-ak-zid','x-ak-version','x-ak-ad-page-name']);
@@ -15,14 +16,16 @@ export function observeSession(win,onChange=()=>{}) {
   proto.open=function(method,url,...rest){let ok=false;try{const u=new URL(url,win.location.href);ok=u.origin===ORIGIN&&u.pathname.startsWith('/pb-newad-web/')}catch{}pending.set(this,{ok,headers:{}});return original.open.call(this,method,url,...rest)};
   proto.setRequestHeader=function(k,v){const p=pending.get(this);if(p?.ok&&HEADER_NAMES.has(k.toLowerCase()))p.headers[k.toLowerCase()]=v;return original.set.call(this,k,v)};
   proto.send=function(...args){const p=pending.get(this);if(p?.ok)capture(p.headers);return original.send.apply(this,args)};
-  return {get ready(){return !!current},get epoch(){return epoch},get identity(){return current?.['x-ak-company-id']&&current?.['x-ak-uid']?JSON.stringify(['x-ak-company-id','x-ak-uid','x-ak-zid'].map(k=>current[k]||'')):null},headers(){if(!current)throw new Error('请刷新领星广告页面，等待店铺数据加载后再试');return {...current,'Content-Type':'application/json','Accept':'application/json'}},dispose(){proto.open=original.open;proto.setRequestHeader=original.set;proto.send=original.send;current=null}};
+  return {get ready(){return !!current},get epoch(){return epoch},get identity(){return current?.['x-ak-company-id']&&current?.['x-ak-uid']?JSON.stringify(['x-ak-company-id','x-ak-uid','x-ak-zid'].map(k=>current[k]||'')):null},uidHash(cryptoApi=globalThis.crypto){return current?.['x-ak-uid']?hashMaintainerUid(current['x-ak-uid'],cryptoApi):Promise.resolve(null);},headers(){if(!current)throw new Error('请刷新领星广告页面，等待店铺数据加载后再试');return {...current,'Content-Type':'application/json','Accept':'application/json'}},dispose(){proto.open=original.open;proto.setRequestHeader=original.set;proto.send=original.send;current=null}};
 }
+const ALLOWED_KW_EXPR_TYPES=new Set(Object.values(TEMPLATE_KW_BID_EXPR));
 export function assertReadOperation(operation,body) {
   if(!Object.hasOwn(ENDPOINTS,operation)) throw new Error('仅允许读取店铺、商品和建议竞价');
   if(operation==='bids'&&(body?.api_method!=='post_targetBidRecommendations'||body?.params?.recommendationType!=='BIDS_FOR_NEW_AD_GROUP'||body?.api_version!=='v3'||body?.sponsored_type!=='sp'))throw new Error('不允许调用创建、更新或已有广告组接口');
   if(operation==='bids') {
     const expressions=body.params.targetingExpressions;
-    if(!Array.isArray(expressions)||!expressions.length||!(expressions.every(e=>AUTO_TYPES.includes(e.type))||expressions.every(e=>e.type==='KEYWORD_BROAD_MATCH')))throw new Error('自动和关键词必须分别读取对应广告组的建议价');
+    const kwType=expressions?.[0]?.type;
+    if(!Array.isArray(expressions)||!expressions.length||!(expressions.every(e=>AUTO_TYPES.includes(e.type))||(ALLOWED_KW_EXPR_TYPES.has(kwType)&&expressions.every(e=>e.type===kwType))))throw new Error('自动和关键词必须分别读取对应广告组的建议价');
   }
   if(operation==='expanded'&&(body?.type?.length!==2||body.type[0]!=='asinExpandedFrom'||body.type[1]!=='asinSameAs'||body.version!==2))throw new Error('只允许原生商品推荐查询，计算仅采用扩展建议');
 }
@@ -84,14 +87,18 @@ export function createClient(session,{fetcher=fetch,timeoutMs=25000,onRequest=()
     } catch(error) {if(error.name==='AbortError'&&!signal?.aborted)throw new Error('读取超时，请重试；本次不使用备用价');throw error}
     finally{clearTimeout(timer);signal?.removeEventListener('abort',cancel)}
   }
-  async function targetSuggestions(profile,asin,key,values,signal){
+  async function targetSuggestions(profile,asin,key,values,signal,template=null){
     if(!['auto','keywords','targets'].includes(key)||!Array.isArray(values)||!values.length)throw new Error('请选择需要读取建议价的目标');
     if(key==='targets'){
+      const targetMatch=template?.channels?.targets?.matchType||'asinExpandedFrom';
       const r=await read('expanded',{asins:[asin],profile_id:profile.profile_id,count:50,type:['asinExpandedFrom','asinSameAs'],version:2},signal);
-      return parseExpandedRecommendations(r,values);
+      return parseExpandedRecommendations(r,values,targetMatch);
     }
-    const expressions=values.map(value=>key==='auto'?{type:value}:{type:'KEYWORD_BROAD_MATCH',value});
-    const r=await read('bids',{api_method:'post_targetBidRecommendations',profile_id:profile.profile_id,api_version:'v3',sponsored_type:'sp',params:{recommendationType:'BIDS_FOR_NEW_AD_GROUP',asins:[asin],targetingExpressions:expressions,bidding:{strategy:'LEGACY_FOR_SALES',adjustments:null}}},signal);
+    const kwMatch=template?.channels?.keywords?.matchType||'BROAD';
+    const kwExpr=TEMPLATE_KW_BID_EXPR[kwMatch]||'KEYWORD_BROAD_MATCH';
+    const strategy=TEMPLATE_API_STRATEGIES[template?.strategy]||'LEGACY_FOR_SALES';
+    const expressions=values.map(value=>key==='auto'?{type:value}:{type:kwExpr,value});
+    const r=await read('bids',{api_method:'post_targetBidRecommendations',profile_id:profile.profile_id,api_version:'v3',sponsored_type:'sp',params:{recommendationType:'BIDS_FOR_NEW_AD_GROUP',asins:[asin],targetingExpressions:expressions,bidding:{strategy,adjustments:null}}},signal);
     return parseNewGroupRecommendations(r,expressions);
   }
   return {
@@ -110,13 +117,14 @@ export function createClient(session,{fetcher=fetch,timeoutMs=25000,onRequest=()
       }
       throw new Error('搜索结果超过500条，请填写完整MSKU');
     },
-    async suggestions(profile,record,signal){
+    async suggestions(profile,record,signal,template=null){
       const result={auto:[],keywords:[],targets:[],errors:{},errorDetails:{}};
       for(const channel of channelInputs(record)){
         if(channel.status!=='pending')continue;
+        if(template&&template.channels?.[channel.key]?.enabled===false)continue;
         try {
           const values=channel.key==='auto'?selectedAutoTypes(record):record[channel.key];
-          result[channel.key]=await targetSuggestions(profile,record.asin,channel.key,values,signal);
+          result[channel.key]=await targetSuggestions(profile,record.asin,channel.key,values,signal,template);
         }catch(error){if(signal?.aborted||error.name==='AbortError')throw error;result.errors[channel.key]=error.message;result.errorDetails[channel.key]={retryable:error.retryable!==false};}
       }
       return result;

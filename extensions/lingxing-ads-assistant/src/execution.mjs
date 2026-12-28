@@ -1,10 +1,9 @@
 import {AUTO_TYPES,SITES,MODEL_VERSION,MIN_ACTIVE_STOCK,validSellableStock,assertCreationStock,clean,resolveProfile,validateProduct} from './model.mjs';
+import {CREATE_LIMITS,STANDARD_TEMPLATE,TEMPLATE_STRATEGY_LABELS,normalizeTemplate,validateTemplate,computeTemplateFallbackBase} from './templates.mjs';
 import {finalPreviewPlans} from './preview.mjs';
 
 export const EXECUTION_VERSION=1;
 export const AUTO_EXPRESSIONS=Object.freeze({CLOSE_MATCH:'queryHighRelMatches',LOOSE_MATCH:'queryBroadRelMatches',SUBSTITUTES:'asinSubstituteRelated',COMPLEMENTS:'asinAccessoryRelated'});
-// Native Lingxing SP seller form bounds inspected on 2026-11-10.
-export const CREATE_LIMITS=Object.freeze({CA:{bid:[.02,1000],budget:[1,1000000]},AU:{bid:[.02,1410],budget:[1.4,1500000]},AE:{bid:[.1,3670],budget:[4,3700000]},UK:{bid:[.02,1000],budget:[1,1000000]}});
 const executionClone=value=>JSON.parse(JSON.stringify(value));
 const sameAmount=(a,b)=>Number.isFinite(Number(a))&&Math.abs(Number(a)-Number(b))<.000001;
 const validEntityId=value=>typeof value==='string'&&/^[1-9]\d*$/.test(value);
@@ -54,24 +53,39 @@ export function completedProductGroups(entries=[]){
   return [...byProduct.values()];
 }
 export function creationCandidates(records){
-  return finalPreviewPlans(records).flatMap(p=>p.campaigns.map(c=>({model:MODEL_VERSION,profileId:p.profileId,shop:p.shop,country:p.country,currency:p.currency,msku:p.product.msku,asin:p.product.asin,parent:p.product.parent||'',stock:p.product.stock,campaign:executionClone(c)})));
+  return finalPreviewPlans(records).flatMap(p=>p.campaigns.map(c=>({model:MODEL_VERSION,profileId:p.profileId,shop:p.shop,country:p.country,currency:p.currency,msku:p.product.msku,asin:p.product.asin,parent:p.product.parent||'',stock:p.product.stock,...(p.template?{template:executionClone(p.template)}:{}),campaign:executionClone(c)})));
+}
+function resolveItemTemplate(item){
+  if(!item?.template)return STANDARD_TEMPLATE;
+  const tpl=normalizeTemplate(item.template);
+  const errs=validateTemplate(tpl);
+  if(errs.length)throw new Error(`模板参数校验未通过：${errs[0]}`);
+  return tpl;
 }
 export function validateCreationItem(item){
-  const c=item?.campaign,config=SITES[item?.country],limits=CREATE_LIMITS[item?.country];
-  if(!config||item.currency!==config.currency||!validEntityId(item.profileId)||!item.shop||!item.msku||!/^[A-Z0-9]{10}$/.test(item.asin||''))throw new Error('店铺、商品或站点信息不完整');
+  const c=item?.campaign,siteBase=SITES[item?.country],limits=CREATE_LIMITS[item?.country];
+  if(!siteBase||item.currency!==siteBase.currency||!validEntityId(item.profileId)||!item.shop||!item.msku||!/^[A-Z0-9]{10}$/.test(item.asin||''))throw new Error('店铺、商品或站点信息不完整');
+  const tpl=resolveItemTemplate(item),siteCfg=tpl.sites[item.country];
   // Older execution receipts have no stock snapshot; live stock is still required by preflight.
   if(item.stock!==undefined&&!validSellableStock(item.stock))throw new Error('未取得有效可售库存');
   if(item.model!==MODEL_VERSION||!['AUTO','BROAD','EXPANDED_ASIN'].includes(c?.type))throw new Error('创建模型或广告类型不符');
+  const expectedStrategyLabel=TEMPLATE_STRATEGY_LABELS[tpl.strategy]||'动态竞价-只降低';
+  const expectedPlacements=tpl.placements||{top:0,rest:0,product:0};
   if(!clean(c.name)||!validCreationText(c.name)||c.name.length>250||!Array.isArray(c.groups)||c.groups.length!==1)throw new Error('活动名称或广告组数量不符合预览模型');
-  if(!sameAmount(c.budget,config.budget)||c.currency!==config.currency||c.bidding!=='动态竞价-只降低'||c.audienceAdjustment!==0||['top','rest','product'].some(k=>c.placements?.[k]!==0))throw new Error('预算、策略或加价已偏离确认模型');
+  if(!sameAmount(c.budget,siteCfg.budget)||c.currency!==siteBase.currency||c.bidding!==expectedStrategyLabel||c.audienceAdjustment!==0||['top','rest','product'].some(k=>Number(c.placements?.[k])!==Number(expectedPlacements[k])))throw new Error('预算、策略或加价已偏离确认模型');
   const g=c.groups[0];
-  if(!clean(g.name)||!validCreationText(g.name)||g.name.length>250||!validCreationText(item.msku)||!sameAmount(g.defaultBid,config.budget/10)||g.products?.length!==1||g.products[0].msku!==item.msku||g.products[0].asin!==item.asin)throw new Error('广告组默认价或主推商品不一致');
+  const chKey=c.type==='AUTO'?'auto':c.type==='BROAD'?'keywords':'targets';
+  if(!tpl.channels[chKey]?.enabled)throw new Error('所选模板已关闭此广告渠道');
+  const expectedDefaultBid=Math.floor(computeTemplateFallbackBase(tpl,item.country,chKey).base*100+1e-8)/100;
+  if(!clean(g.name)||!validCreationText(g.name)||g.name.length>250||!validCreationText(item.msku)||!sameAmount(g.defaultBid,expectedDefaultBid)||g.products?.length!==1||g.products[0].msku!==item.msku||g.products[0].asin!==item.asin)throw new Error('广告组默认价或主推商品不一致');
   if(!Array.isArray(g.targets)||!g.targets.length)throw new Error('没有选用投放目标');
-  if((c.type==='AUTO'&&g.targets.length>4)||(c.type==='BROAD'&&g.targets.length>5)||(c.type==='EXPANDED_ASIN'&&(g.targets.length<3||g.targets.length>5)))throw new Error('投放目标数量不符合首轮模型');
+  const maxKw=tpl.channels.keywords.maxCount??5,minTgt=tpl.channels.targets.minCount??3,maxTgt=tpl.channels.targets.maxCount??5;
+  if((c.type==='AUTO'&&g.targets.length>4)||(c.type==='BROAD'&&g.targets.length>maxKw)||(c.type==='EXPANDED_ASIN'&&(g.targets.length<minTgt||g.targets.length>maxTgt)))throw new Error('投放目标数量不符合模板要求');
+  const kwMatch=tpl.channels.keywords.matchType||'BROAD',targetMatch=tpl.channels.targets.matchType||'asinExpandedFrom';
   const seen=new Set();
   for(const t of g.targets){
-    if(t.state!=='enabled'||!Number.isFinite(t.bid)||t.bid<limits.bid[0]||t.bid>limits.bid[1]||!sameAmount(t.bid,Math.round(t.bid*100)/100))throw new Error(`目标竞价不在本站允许范围 ${limits.bid[0]}–${limits.bid[1]} ${config.currency}，请返回预览核对`);
-    const valid=c.type==='AUTO'?AUTO_TYPES.includes(t.type)&&t.value==='':c.type==='BROAD'?t.type==='BROAD'&&validCreationText(t.value)&&t.value.length>0&&t.value.length<=80:t.type==='asinExpandedFrom'&&/^[A-Z0-9]{10}$/.test(t.value)&&t.value!==item.asin;
+    if(t.state!=='enabled'||!Number.isFinite(t.bid)||t.bid<limits.bid[0]||t.bid>limits.bid[1]||!sameAmount(t.bid,Math.round(t.bid*100)/100))throw new Error(`目标竞价不在本站允许范围 ${limits.bid[0]}–${limits.bid[1]} ${siteBase.currency}，请返回预览核对`);
+    const valid=c.type==='AUTO'?AUTO_TYPES.includes(t.type)&&t.value==='':c.type==='BROAD'?t.type===kwMatch&&validCreationText(t.value)&&t.value.length>0&&t.value.length<=80:t.type===targetMatch&&/^[A-Z0-9]{10}$/.test(t.value)&&t.value!==item.asin;
     if(!valid)throw new Error('投放类型或目标内容与预览模型不符');
     const key=c.type==='AUTO'?t.type:t.value.toLowerCase();if(seen.has(key))throw new Error('投放目标重复');seen.add(key);
   }
@@ -79,17 +93,21 @@ export function validateCreationItem(item){
 }
 export function buildCreationPayload(item,{state='paused',startDate}={}){
   validateCreationItem(item);
+  const tpl=resolveItemTemplate(item);
   const parsedDate=new Date(startDate+'T00:00:00Z');
   if(!['paused','enabled'].includes(state)||!/^\d{4}-\d{2}-\d{2}$/.test(startDate||'')||!Number.isFinite(parsedDate.getTime())||parsedDate.toISOString().slice(0,10)!==startDate)throw new Error('请选择有效开始日期和创建状态');
-  if(item.stock!==undefined)assertCreationStock(item.stock,state);
+  if(item.stock!==undefined)assertCreationStock(item.stock,state,tpl.risk.minEnableStock);
   const c=item.campaign,g=c.groups[0],auto=c.type==='AUTO',keyword=c.type==='BROAD';
+  const kwMatch=tpl.channels.keywords.matchType||'BROAD';
+  const targetMatch=tpl.channels.targets.matchType||'asinExpandedFrom';
+  const strategy=tpl.strategy||'legacyForSales';
   const targeting=auto?'1':'2',targetType=auto?'':keyword?'KEYWORD':'TARGET';
-  const adjustments=[{predicate:'placementTop',percentage:0},{predicate:'placementRestOfSearch',percentage:0},{predicate:'placementProductPage',percentage:0}];
-  const group={negative_keywords:[],keywords:[],negative_targets:[],targets:[],state:'enabled',sponsored_type:'sp',targeting_type:targeting,keyword_name:keyword?'关键词':'',target_type:targetType,match_type:auto?'':keyword?'BROAD':'ASIN',default_bid:String(g.defaultBid),custom_name:g.name};
+  const adjustments=[{predicate:'placementTop',percentage:Number(c.placements?.top)||0},{predicate:'placementRestOfSearch',percentage:Number(c.placements?.rest)||0},{predicate:'placementProductPage',percentage:Number(c.placements?.product)||0}];
+  const group={negative_keywords:[],keywords:[],negative_targets:[],targets:[],state:'enabled',sponsored_type:'sp',targeting_type:targeting,keyword_name:keyword?'关键词':'',target_type:targetType,match_type:auto?'':keyword?kwMatch:'ASIN',default_bid:String(g.defaultBid),custom_name:g.name};
   if(auto)group.targets=AUTO_TYPES.map(type=>{const selected=g.targets.find(t=>t.type===type);return {expression_type:'auto',state:selected?'enabled':'paused',sponsored_type:'sp',bid:String(selected?.bid??g.defaultBid),expression:[{type:AUTO_EXPRESSIONS[type]}]};});
-  else if(keyword)group.keywords=g.targets.map(t=>({state:'enabled',sponsored_type:'sp',keyword_text:t.value,match_type:'BROAD',bid:String(t.bid)}));
-  else group.targets=g.targets.map(t=>({state:'enabled',sponsored_type:'sp',bid:String(t.bid),expression:[{type:'asinExpandedFrom',value:t.value}]}));
-  return {profile_id:item.profileId,portfolio_id:0,budget:String(c.budget),start_date:startDate,strategy:'legacyForSales',default_bid:String(g.defaultBid),build_type:2,ex_option:{type:0,option:[]},adjustments,keyword_match_type_list:['BROAD'],keyword_text_list:{},campaign_name_template:[{index:0,tag:'TAG_CUSTOM',value:c.name}],ad_group_name_template:[{index:0,tag:'TAG_CUSTOM',value:g.name}],groups:[{skus:[{state:'enabled',sku:item.msku,asin:item.asin,sponsored_types:['sp']}],campaigns:[{state,sponsored_type:'sp',campaign_negative_keywords:[],campaign_negative_targets:[],custom_name:c.name,keyword_name:group.keyword_name,target_type:targetType,match_type:'',targeting_type:targeting,strategy:'legacyForSales',budget:String(c.budget),ad_groups:[group],adjustments}]}]};
+  else if(keyword)group.keywords=g.targets.map(t=>({state:'enabled',sponsored_type:'sp',keyword_text:t.value,match_type:kwMatch,bid:String(t.bid)}));
+  else group.targets=g.targets.map(t=>({state:'enabled',sponsored_type:'sp',bid:String(t.bid),expression:[{type:targetMatch,value:t.value}]}));
+  return {profile_id:item.profileId,portfolio_id:0,budget:String(c.budget),start_date:startDate,strategy,default_bid:String(g.defaultBid),build_type:2,ex_option:{type:0,option:[]},adjustments,keyword_match_type_list:[kwMatch],keyword_text_list:{},campaign_name_template:[{index:0,tag:'TAG_CUSTOM',value:c.name}],ad_group_name_template:[{index:0,tag:'TAG_CUSTOM',value:g.name}],groups:[{skus:[{state:'enabled',sku:item.msku,asin:item.asin,sponsored_types:['sp']}],campaigns:[{state,sponsored_type:'sp',campaign_negative_keywords:[],campaign_negative_targets:[],custom_name:c.name,keyword_name:group.keyword_name,target_type:targetType,match_type:'',targeting_type:targeting,strategy,budget:String(c.budget),ad_groups:[group],adjustments}]}]};
 }
 export async function executionFingerprint(payload,cryptoApi=globalThis.crypto){
   const bytes=await cryptoApi.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(payload)));
@@ -126,9 +144,10 @@ export async function preflightCreation(items,services,{state='paused',signal,on
         products.set(key,product);
         if(product.parent){const parentKey=JSON.stringify([item.profileId,product.parent]);const prev=parents.get(parentKey);if(prev&&prev!==key)throw new Error('本批同父产品存在多个主推子体');parents.set(parentKey,key);}
       }
-      stock=products.get(key).stock;assertCreationStock(stock,state);
+      const tpl=resolveItemTemplate(item),minStock=tpl.risk.minEnableStock;
+      stock=products.get(key).stock;assertCreationStock(stock,state,minStock);
       const existing=await services.findCampaigns(item,signal);assertSession();
-      results.push({key:executionKey(item),ok:existing.length===0,item,stock,pausedOnly:stock<MIN_ACTIVE_STOCK,message:existing.length?'同名广告活动已存在，已阻止重复创建':stock<MIN_ACTIVE_STOCK?`可售库存${stock}，仅可创建暂停活动；到货后请在领星手动启用`:'库存、资格及名称检查通过',existingIds:existing.map(c=>c.campaign_id)});
+      results.push({key:executionKey(item),ok:existing.length===0,item,stock,minEnableStock:minStock,pausedOnly:stock<minStock,message:existing.length?'同名广告活动已存在，已阻止重复创建':stock<minStock?`可售库存${stock}，仅可创建暂停活动；到货后请在领星手动启用`:'库存、资格及名称检查通过',existingIds:existing.map(c=>c.campaign_id)});
     }catch(error){if(signal?.aborted||error.kind==='rate_limit')throw error;results.push({key:executionKey(item),ok:false,item,stock,message:error.message});}
   }
   // If two selected children share a parent, block both, not only the second one.
@@ -150,7 +169,9 @@ export function inspectCreatedGroup(item,payload,group,logs){
   const allTargetsCreated=expectedTargets.every(t=>loggedTargets.some(a=>executionTargetKey(a)===executionTargetKey(t)&&validEntityId(t.keyword_text?a.keyword_id:a.target_id)));
   const pending=!hasBase||!productLog||!allTargetsCreated||!relevant.length||relevant.some(r=>Number(r.status)!==1)||Number(group.build_status)!==1;
   if(pending)return {status:'submitted',message:'领星后台仍在创建，稍后检查结果',campaignId:c.campaign_id||null,adGroupId:g?.ad_group_id||null};
-  const mismatch=group.campaigns.length!==1||c.ad_groups.length!==1||group.skus?.length!==1||group.skus[0].sku!==item.msku||group.skus[0].asin!==item.asin||group.skus[0].state!=='enabled'||c.start_date!==payload.start_date||c.sponsored_type!=='sp'||!sameTargetingType(c.targeting_type,expected.targeting_type)||!sameTargetingType(g.targeting_type,eg.targeting_type)||g.match_type!==eg.match_type||!sameAmount(c.budget,expected.budget)||!sameAmount(g.default_bid,eg.default_bid)||c.strategy!=='legacyForSales'||c.state!==expected.state||g.state!=='enabled'||!Array.isArray(c.adjustments)||c.adjustments.some(a=>Number(a.percentage)!==0)||(c.shopper_cohort_bidding||[]).some(a=>Number(a.percentage)!==0)||actualTargets.length!==expectedTargets.length||expectedTargets.some(t=>{const matches=actualTargets.filter(a=>executionTargetKey(a)===executionTargetKey(t));return matches.length!==1||matches[0].state!==t.state||!sameAmount(matches[0].bid,t.bid);});
+  const expectedAdj=new Map((expected.adjustments||[]).map(a=>[a.predicate,Number(a.percentage)||0]));
+  const adjMismatch=!Array.isArray(c.adjustments)||c.adjustments.some(a=>Number(a.percentage)!==(expectedAdj.get(a.predicate)??0));
+  const mismatch=group.campaigns.length!==1||c.ad_groups.length!==1||group.skus?.length!==1||group.skus[0].sku!==item.msku||group.skus[0].asin!==item.asin||group.skus[0].state!=='enabled'||c.start_date!==payload.start_date||c.sponsored_type!=='sp'||!sameTargetingType(c.targeting_type,expected.targeting_type)||!sameTargetingType(g.targeting_type,eg.targeting_type)||g.match_type!==eg.match_type||!sameAmount(c.budget,expected.budget)||!sameAmount(g.default_bid,eg.default_bid)||c.strategy!==expected.strategy||c.state!==expected.state||g.state!=='enabled'||adjMismatch||(c.shopper_cohort_bidding||[]).some(a=>Number(a.percentage)!==0)||actualTargets.length!==expectedTargets.length||expectedTargets.some(t=>{const matches=actualTargets.filter(a=>executionTargetKey(a)===executionTargetKey(t));return matches.length!==1||matches[0].state!==t.state||!sameAmount(matches[0].bid,t.bid);});
   if(mismatch)return {status:'review',message:'活动已生成，但配置回读与预览不同，请在领星核实',campaignId:c.campaign_id,adGroupId:g.ad_group_id};
   const ids=relevant.flatMap(r=>r.product_ads||[]).filter(a=>a.sku===item.msku&&a.asin===item.asin).map(a=>a.ad_id);
   return {status:'complete',message:expected.state==='paused'?'创建完成，活动已暂停':'创建完成，活动已启用',campaignId:c.campaign_id,adGroupId:g.ad_group_id,adIds:ids};
