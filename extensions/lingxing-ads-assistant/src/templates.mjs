@@ -1,8 +1,9 @@
 export const TEMPLATE_SCHEMA='lingxing-ads-template-v1';
 export const TEMPLATE_CATALOG_SCHEMA='lingxing-ads-template-catalog-v1';
 export const STANDARD_TEMPLATE_ID='team-standard-v1';
-export const PRESETS_URL='https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/presets.json';
-export const PRESETS_FALLBACK_URL='https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/presets.json';
+export const PRESETS_URL='https://ads.samforo.icu/userscripts/lingxing-ads-assistant/presets.json';
+export const PRESETS_FALLBACK_URL='https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/presets.json';
+export const PRESETS_RAW_FALLBACK_URL='https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/presets.json';
 export const MAX_TEMPLATE_FILE_BYTES=256*1024;
 export const MAX_TEMPLATES_STORAGE_BYTES=512*1024;
 
@@ -406,8 +407,9 @@ export function mergeTemplateCatalog({remoteTemplates=[],importedTemplates=[],dr
   return {templates:[...byId.values()],cleanedImported,cleanedDrafts};
 }
 
-export async function fetchRemotePresets({fetcher=fetch,url=PRESETS_URL,fallbackUrl=PRESETS_FALLBACK_URL,timeoutMs=8000}={}){
-  const urls=[url,...(fallbackUrl&&fallbackUrl!==url?[fallbackUrl]:[])];
+export async function fetchRemotePresets({fetcher=fetch,url=PRESETS_URL,fallbackUrl=PRESETS_FALLBACK_URL,fallbackUrls=null,timeoutMs=8000}={}){
+  const candidates=Array.isArray(fallbackUrls)?[url,...fallbackUrls]:[url,fallbackUrl,PRESETS_RAW_FALLBACK_URL];
+  const urls=[...new Set(candidates.filter(Boolean))];
   let lastError=null;
   for(const targetUrl of urls){
     const controller=new AbortController();

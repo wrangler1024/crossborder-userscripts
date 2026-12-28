@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星广告创建助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts/lingxing-ads-assistant
-// @version      0.11.4
+// @version      0.11.5
 // @description  Excel导入、库存与建议价校验、三活动预览，确认后批量创建；本地保存与备份。
 // @author       Samforo
 // @homepageURL  https://github.com/wrangler1024/crossborder-userscripts/tree/main/extensions/lingxing-ads-assistant
@@ -13,9 +13,9 @@
 // @noframes
 // @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
-// @require      https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@lingxing-ads-assistant-v0.11.4/scripts/lingxing-ads-assistant/lingxing-ads-assistant.runtime.js#sha256=7e12859419fdc5b8b182adfd9335f3b592e7ccc64a1d09234f3d52289a80b128
-// @updateURL    https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.meta.js
-// @downloadURL  https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js
+// @require      https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@lingxing-ads-assistant-v0.11.5/scripts/lingxing-ads-assistant/lingxing-ads-assistant.runtime.js#sha256=502578f28678bee900794f5dc3702a8ee70c16dc06c6bd5245547f4868c4eb95
+// @updateURL    https://ads.samforo.icu/userscripts/lingxing-ads-assistant/lingxing-ads-assistant.meta.js
+// @downloadURL  https://ads.samforo.icu/userscripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js
 // ==/UserScript==
 
 // Small installation entry. The versioned runtime above is integrity-checked and cached by Tampermonkey.

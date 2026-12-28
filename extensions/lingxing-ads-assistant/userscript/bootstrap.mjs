@@ -8,6 +8,6 @@ export function bootUserscript({XLSX,win,templateBase64,registerMenu}){
   const open=()=>{if(app)app.open();else win.postMessage({type:'LX_ADS_LAUNCHER_CONTROL',action:'open'},win.location.origin);};
   registerMenu('打开广告创建助手',open);
   registerMenu('显示广告助手侧边入口',()=>{if(app)app.showLauncher();else open();});
-  registerMenu('检查广告助手更新',()=>win.open('https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js','_blank','noopener'));
+  registerMenu('检查广告助手更新',()=>win.open('https://ads.samforo.icu/userscripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js','_blank','noopener'));
   return app;
 }
