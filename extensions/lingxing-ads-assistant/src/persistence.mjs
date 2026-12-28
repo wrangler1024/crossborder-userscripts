@@ -45,9 +45,9 @@ function savedWorkbook(book){
   return out;
 }
 export function previewSnapshot(state){
-  return {schema:DRAFT_SCHEMA,model:MODEL_VERSION,fileName:state.fileName||'',sheet:state.sheet||state.records[0]?.sheet||'',batchTime:state.batchTime||'',active:state.active||0,book:savedWorkbook(state.book),records:state.records.map(savedRecord)};
+  return {schema:DRAFT_SCHEMA,model:MODEL_VERSION,fileName:state.fileName||'',sheet:state.sheet||state.records[0]?.sheet||'',batchTime:state.batchTime||'',active:state.active||0,...(state.activeTemplateId?{activeTemplateId:state.activeTemplateId}:{}),book:savedWorkbook(state.book),records:state.records.map(savedRecord)};
 }
-export function restorePreview(snapshot){
+export function restorePreview(snapshot,template=null){
   if(snapshot?.schema!==DRAFT_SCHEMA||snapshot.model!==MODEL_VERSION)throw new Error('本地预览版本不兼容，请重新导入校验');
   if(!Array.isArray(snapshot.records)||snapshot.records.length>500||!snapshot.book?.SheetNames?.length||!snapshot.book.SheetNames.every(n=>typeof n==='string'&&snapshot.book.Sheets?.[n]))throw new Error('本地预览内容不完整，请重新导入');
   const records=snapshot.records.map(value=>{
@@ -55,11 +55,11 @@ export function restorePreview(snapshot){
     const r=savedRecord(value);
     if(r.previewValidated){
       if(r.product?.msku!==r.msku||r.product?.asin!==r.asin||!/^\d+$/.test(r.profile?.profile_id||'')||r.profile?.alias!==r.site||!r.validatedAt||!r.batchTime)throw new Error('本地商品校验信息不一致，请重新校验');
-      rebuildPreview(r);
+      rebuildPreview(r,template);
     }else{r.plan=null;r.status=r.issues.length||r.error?'blocked':'pending';}
     return r;
   });
-  return {records,book:savedWorkbook(snapshot.book),fileName:String(snapshot.fileName||''),sheet:String(snapshot.sheet||records[0]?.sheet||snapshot.book.SheetNames[0]),batchTime:String(snapshot.batchTime||''),active:Math.max(0,Math.min(Number.isInteger(snapshot.active)?snapshot.active:0,records.length-1)),autoRetryEnabled:false};
+  return {records,book:savedWorkbook(snapshot.book),fileName:String(snapshot.fileName||''),sheet:String(snapshot.sheet||records[0]?.sheet||snapshot.book.SheetNames[0]),batchTime:String(snapshot.batchTime||''),active:Math.max(0,Math.min(Number.isInteger(snapshot.active)?snapshot.active:0,records.length-1)),...(typeof snapshot.activeTemplateId==='string'?{activeTemplateId:snapshot.activeTemplateId}:{}),autoRetryEnabled:false};
 }
 export async function previewScope(identity,cryptoApi=globalThis.crypto){
   if(!identity)return null;

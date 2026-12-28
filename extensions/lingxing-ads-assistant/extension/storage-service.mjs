@@ -7,7 +7,7 @@ function compactExecutionItem(item){
   const c=item?.campaign,g=c?.groups?.[0];
   if(!g||!Array.isArray(g.targets))return item;
   return {
-    ...storagePick(item,['model','profileId','shop','country','currency','msku','asin','parent','stock']),
+    ...storagePick(item,['model','profileId','shop','country','currency','msku','asin','parent','stock','template']),
     campaign:{
       ...storagePick(c,['type','name','budget','currency','bidding','audienceAdjustment']),
       placements:storagePick(c.placements,['top','rest','product']),
@@ -93,11 +93,21 @@ export function createStorageService(storage,{revision=()=>crypto.randomUUID(),n
     try{await storage.set({[key]:next});}catch{throw new Error('创建记录无法保存，已停止继续提交');}
     return request.action==='execution_claim'?{claimed:true,entry:nextEntry}:nextEntry;
   }
+  async function templatesStore(request){
+    const key='ads-templates-v1:'+request.scope;
+    if(request.action==='templates_read')return (await storage.get(key))[key]||null;
+    const payload=request.templates;
+    if(!payload||typeof payload!=='object'||storageUtf8Bytes(payload)>512*1024)throw new Error('模板配置超过本地保存容量或格式无效');
+    const saved={...payload,updatedAt:now()};
+    try{await storage.set({[key]:saved});}catch{throw new Error('模板配置保存失败，请检查浏览器存储空间');}
+    return saved;
+  }
   return request=>{
     const run=async()=>{
       if(!/^[a-f0-9]{64}$/.test(request.scope||''))throw new Error('本地预览请求无效');
       if(['backup_export','backup_import'].includes(request.action))return backup(request);
       if(['execution_read','execution_claim','execution_update'].includes(request.action))return execution(request);
+      if(['templates_read','templates_write'].includes(request.action))return templatesStore(request);
       if(!['read','write','clear'].includes(request.action))throw new Error('本地预览请求无效');
       const key='ads-preview-v1:'+request.scope;
       const previous=(await storage.get(key))[key]||null;

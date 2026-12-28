@@ -2,17 +2,28 @@ import {creationCandidates,executionKey,incompleteChannelGroups,completedProduct
 import {createExecutionClient,createExecutionJournal} from './execution-client.mjs';
 import {previewScope} from './persistence.mjs';
 import {MIN_ACTIVE_STOCK,validSellableStock} from './model.mjs';
+import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,diffTemplate} from './templates.mjs';
 
-export function openExecutionDialog({shadow,records,session,reader,transport,onBusy=()=>{}}){
+export function openExecutionDialog({shadow,records,session,reader,transport,activeTemplate=null,onBusy=()=>{}}){
   const create=(tag,attrs={},...children)=>{const node=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(k==='class')node.className=v;else if(k.startsWith('on'))node.addEventListener(k.slice(2),v);else if(v!==undefined&&v!==false)node.setAttribute(k,String(v));}for(const child of children.flat())if(child!==undefined&&child!==null)node.append(child instanceof Node?child:document.createTextNode(String(child)));return node;};
   const candidates=creationCandidates(records),currentKeys=new Set(candidates.map(executionKey)),services=createExecutionClient(session,reader);
-  let journal,entries=[],checks=[],selected=new Set(),selectionInitialized=false,busy=false,submitting=false,stopRequested=false,closed=false,pollTimer=null,pollCount=0;
+  const tpl=activeTemplate||STANDARD_TEMPLATE;
+  const isNonStd=tpl.id!==STANDARD_TEMPLATE_ID;
+  const tplDiffs=isNonStd?diffTemplate(tpl):[];
+  let journal,entries=[],checks=[],selected=new Set(),selectionInitialized=false,busy=false,submitting=false,stopRequested=false,closed=false,pollTimer=null,pollCount=0,nonStdAck=!isNonStd;
   const readController=new AbortController(),owner=crypto.randomUUID();
   const states={checking:'提交前复核',submitting:'提交中',not_sent:'尚未提交',submitted:'后台创建中',unknown:'结果待核实',failed:'创建失败',review:'待人工核对',complete:'已完成'};
   const date=new Date(),pad=n=>String(n).padStart(2,'0');
   const startDate=create('input',{type:'date',id:'creation-date',value:`${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}`,onchange:()=>render()});
   const mode=create('select',{id:'creation-state',onchange:()=>render()},create('option',{value:'paused'},'暂停'),create('option',{value:'enabled'},'启用'));
   const message=create('p',{class:'creation-message',role:'status'},'正在加载创建记录…'),summary=create('div',{class:'creation-summary'}),modeHint=create('p',{class:'muted'}),channelAlert=create('div',{class:'creation-channel-alert',hidden:true}),completeSummary=create('div',{class:'creation-complete-summary',hidden:true}),body=create('tbody');
+  const ackCheckbox=isNonStd?create('input',{type:'checkbox',id:'creation-nonstd-ack',checked:false,onchange:e=>{nonStdAck=e.target.checked;render();}}):null;
+  const tplAudit=isNonStd?create('div',{class:'creation-tpl-audit non-std'},
+    create('div',{class:'creation-tpl-audit-head'},create('span',{},`本次创建使用非标准模板：${tpl.name}（${tpl.version}）`),create('span',{class:'tpl-badge warn'},`偏离标准 ${tplDiffs.length} 项 · 需二次确认`)),
+    create('div',{},`维护人：${tpl.owner||'未填写'} · 竞价策略：${TEMPLATE_STRATEGY_LABELS[tpl.strategy]||tpl.strategy} · 广告位加价：顶+${tpl.placements.top}% / 余+${tpl.placements.rest}% / 商品页+${tpl.placements.product}%`),
+    tplDiffs.length?create('div',{style:'margin-top:5px'},tplDiffs.map(d=>create('span',{class:'tpl-diff-chip',style:'margin:2px 4px 2px 0'},`${d.label}: ${d.from} → `,create('b',{},d.to)))):null,
+    create('label',{class:'creation-tpl-ack'},ackCheckbox,create('span',{},`我已核对上述非标准参数差异，确认按「${tpl.name} (${tpl.version})」提交创建`))
+  ):null;
   const closeButton=create('button',{onclick:()=>close()},'返回预览');
   const checkButton=create('button',{onclick:()=>void check()},'重新检查');
   const resultButton=create('button',{onclick:()=>void checkResults()},'检查创建结果');
@@ -22,6 +33,7 @@ export function openExecutionDialog({shadow,records,session,reader,transport,onB
   const dialog=create('dialog',{class:'execution-dialog','aria-label':'批量创建广告'},
     create('div',{class:'creation-heading'},create('h2',{},'批量创建广告'),closeButton),
     create('p',{class:'muted'},'以当前预览的商品、目标和竞价创建；失败或未选用的渠道不纳入本次清单。'),
+    tplAudit,
     create('div',{class:'creation-options'},create('label',{},'创建后状态 ',mode),create('label',{},'开始日期（站点当地日期） ',startDate)),modeHint,summary,channelAlert,completeSummary,message,
     create('div',{class:'creation-table'},create('table',{},create('thead',{},create('tr',{},['选择','商品 / 店铺','广告活动 / 投放目标','日预算','检查与结果'].map(s=>create('th',{},s)))),body)),
     create('div',{class:'creation-actions'},checkButton,resultButton,exportButton,stopButton,submitButton));
@@ -34,7 +46,8 @@ export function openExecutionDialog({shadow,records,session,reader,transport,onB
   function record(entry){const i=entries.findIndex(e=>e.key===entry.key);if(i<0)entries.push(entry);else entries[i]=entry;render();}
   function selectable(item){const key=executionKey(item),entry=findEntry(key);return currentKeys.has(key)&&checks.find(c=>c.key===key)?.ok&&(!entry||['not_sent','checking'].includes(entry.status));}
   function chosen(){return candidates.filter(item=>selected.has(executionKey(item))&&selectable(item));}
-  function pausedOnly(item){const check=checks.find(c=>c.key===executionKey(item));return !validSellableStock(check?.stock)||check.stock<MIN_ACTIVE_STOCK||(item.stock!==undefined&&item.stock<MIN_ACTIVE_STOCK);}
+  function itemMinStock(item){return item?.template?.risk?.minEnableStock??tpl.risk?.minEnableStock??MIN_ACTIVE_STOCK;}
+  function pausedOnly(item){const minStock=itemMinStock(item),check=checks.find(c=>c.key===executionKey(item));return !validSellableStock(check?.stock)||check.stock<minStock||(item.stock!==undefined&&item.stock<minStock);}
   function render(){
     if(closed)return;
     const list=chosen(),sums={};for(const item of list)sums[item.currency]=(sums[item.currency]||0)+item.campaign.budget;
@@ -65,9 +78,10 @@ export function openExecutionDialog({shadow,records,session,reader,transport,onB
         }},`复制全部 ${allCompletedNames.length} 个已完成活动名`)
       );
     }
-    modeHint.textContent=lowStock?`已选${lowStock}个低库存活动，本批仅可创建暂停活动。到货并确认可售库存至少${MIN_ACTIVE_STOCK}件后，由运营在领星手动启用。`:mode.value==='paused'?'活动创建为暂停状态，后续可在领星手动启用。自动广告未勾选的定位类型也会明确暂停。':'活动创建后可开始投放，整批完成前也可能产生广告消耗。提交前逐个复核可售库存至少10件。';
-    mode.disabled=startDate.disabled=busy;closeButton.disabled=submitting;checkButton.disabled=busy;resultButton.disabled=busy||!entries.some(e=>!['not_sent','checking','complete'].includes(e.status));exportButton.disabled=!entries.length;
-    submitButton.disabled=busy||!list.length||!startDate.value;submitButton.textContent=`确认创建${mode.value==='enabled'?'并启用':''} ${list.length} 个${mode.value==='paused'?'暂停':''}活动`;
+    const minStock=tpl.risk?.minEnableStock??MIN_ACTIVE_STOCK;
+    modeHint.textContent=lowStock?`已选${lowStock}个低库存活动，本批仅可创建暂停活动。到货并确认可售库存至少${minStock}件后，由运营在领星手动启用。`:mode.value==='paused'?'活动创建为暂停状态，后续可在领星手动启用。自动广告未勾选的定位类型也会明确暂停。':`活动创建后可开始投放，整批完成前也可能产生广告消耗。提交前逐个复核可售库存至少${minStock}件。`;
+    mode.disabled=startDate.disabled=busy;if(ackCheckbox)ackCheckbox.disabled=busy;closeButton.disabled=submitting;checkButton.disabled=busy;resultButton.disabled=busy||!entries.some(e=>!['not_sent','checking','complete'].includes(e.status));exportButton.disabled=!entries.length;
+    submitButton.disabled=busy||!list.length||!startDate.value||(isNonStd&&!nonStdAck);submitButton.textContent=`确认创建${mode.value==='enabled'?'并启用':''} ${list.length} 个${mode.value==='paused'?'暂停':''}活动`;
     stopButton.hidden=!submitting;stopButton.disabled=stopRequested;
     body.replaceChildren(...displayed().map(item=>{
       const key=executionKey(item),entry=findEntry(key),check=checks.find(c=>c.key===key),eligible=selectable(item),status=entry?states[entry.status]:check?check.ok?pausedOnly(item)?'仅可暂停创建':'可创建':'未通过':'待检查';

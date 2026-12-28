@@ -1,0 +1,97 @@
+{
+  "schema": "lingxing-ads-template-catalog-v1",
+  "updatedAt": "2026-12-28",
+  "maintainerUidHashes": [
+    "a2dab631886db472fdea9c5c2fd1a79ea13235ab8f52b8d883e7f2a90de896c5",
+    "495487eb9b8734576a1d541610a3c41dee4a34d0f510539566adc58cd74853c1",
+    "2b38f391d46c138d7b2b29ffd037e4963324acc80fa17c29845a411e5303e45b",
+    "01a3bd3b8f55e0a2b823061a1ab3f4bbb6e57bfb9fb536c9d1a90908caacd57e"
+  ],
+  "templates": [
+    {
+      "id": "team-standard-v1",
+      "name": "团队标准模板 · 精铺首轮测款",
+      "version": "v1.0",
+      "source": "official",
+      "locked": true,
+      "owner": "团队标准基线",
+      "updatedAt": "2026-12-28",
+      "expiresAt": "",
+      "description": "沿用现行精铺首轮测款标准口径：CA 4 / AU 4 / AE 10 / UK 2；有建议下限时紧密/同类/手动×90%、宽泛/关联×75%；缺建议价按日预算÷10（宽泛/关联×85%）；只降低、广告位加价0%、启用库存≥10件。",
+      "strategy": "legacyForSales",
+      "placements": {
+        "top": 0,
+        "rest": 0,
+        "product": 0
+      },
+      "channels": {
+        "auto": {
+          "enabled": true,
+          "suffix": "自动"
+        },
+        "keywords": {
+          "enabled": true,
+          "matchType": "BROAD",
+          "maxCount": 5,
+          "suffix": "手动-关键词"
+        },
+        "targets": {
+          "enabled": true,
+          "matchType": "asinExpandedFrom",
+          "minCount": 3,
+          "maxCount": 5,
+          "suffix": "手动-商品投放"
+        }
+      },
+      "bidRules": {
+        "autoCloseSubMult": 0.9,
+        "autoLooseCompMult": 0.75,
+        "autoLooseCompFallbackMult": 0.85,
+        "keywordMult": 0.9,
+        "targetMult": 0.9
+      },
+      "risk": {
+        "defaultState": "paused",
+        "minEnableStock": 10
+      },
+      "sites": {
+        "CA": {
+          "budget": 4,
+          "maxBid": 0.65,
+          "fallbackMode": "budget_div",
+          "fallbackDivisor": 10,
+          "fallbackFixed": 0.4,
+          "kwFallbackDivisor": 10,
+          "kwFallbackFixed": 0.4
+        },
+        "AU": {
+          "budget": 4,
+          "maxBid": 0.65,
+          "fallbackMode": "budget_div",
+          "fallbackDivisor": 10,
+          "fallbackFixed": 0.4,
+          "kwFallbackDivisor": 10,
+          "kwFallbackFixed": 0.4
+        },
+        "AE": {
+          "budget": 10,
+          "maxBid": 1.6,
+          "fallbackMode": "budget_div",
+          "fallbackDivisor": 10,
+          "fallbackFixed": 1,
+          "kwFallbackDivisor": 10,
+          "kwFallbackFixed": 1
+        },
+        "UK": {
+          "budget": 2,
+          "maxBid": 0.35,
+          "fallbackMode": "budget_div",
+          "fallbackDivisor": 10,
+          "fallbackFixed": 0.2,
+          "kwFallbackDivisor": 10,
+          "kwFallbackFixed": 0.2
+        }
+      }
+    }
+  ]
+}
