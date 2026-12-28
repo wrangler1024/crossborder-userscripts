@@ -14,7 +14,9 @@ test('安装入口保持小体积且不含长行，程序锁定版本并校验�
   assert.ok(entry.startsWith(meta.trimEnd()));
   const urls=[...entry.matchAll(/^\/\/ @require\s+(\S+)$/gm)].map(m=>m[1]);assert.equal(urls.length,1);
   const sha=crypto.createHash('sha256').update(runtime).digest('hex');
-  assert.equal(urls[0],`https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/lingxing-ads-assistant-v${APP_VERSION}/scripts/lingxing-ads-assistant/lingxing-ads-assistant.runtime.js#sha256=${sha}`);
+  assert.equal(urls[0],`https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@lingxing-ads-assistant-v${APP_VERSION}/scripts/lingxing-ads-assistant/lingxing-ads-assistant.runtime.js#sha256=${sha}`);
+  assert.match(entry,/^\/\/ @updateURL\s+https:\/\/cdn\.jsdelivr\.net\/gh\/wrangler1024\/crossborder-userscripts@main\/scripts\/lingxing-ads-assistant\/lingxing-ads-assistant\.meta\.js$/m);
+  assert.match(entry,/^\/\/ @downloadURL\s+https:\/\/cdn\.jsdelivr\.net\/gh\/wrangler1024\/crossborder-userscripts@main\/scripts\/lingxing-ads-assistant\/lingxing-ads-assistant\.user\.js$/m);
   assert.ok(!entry.includes('@connect'));
   assert.deepEqual([...entry.matchAll(/^\/\/ @match\s+(\S+)$/gm)].map(m=>m[1]),['https://ads.lingxing.com/amazon/*','https://ads.lingxing.com/ad_report/*']);
   const {code,templateBase64}=await applicationBundle();assert.ok(runtime.includes(code));assert.ok(runtime.includes(templateBase64));

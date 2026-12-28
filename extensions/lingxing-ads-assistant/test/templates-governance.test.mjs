@@ -430,3 +430,19 @@ test('主窗口与模板治理弹窗均支持最大化/还原，并记忆主窗�
     assert.equal(sharedStorage.get('lx_ads_assistant_maximized'),'0');
   }finally{second.dom.window.close();}
 });
+
+test('远端模板清单默认走jsDelivr并在主源503时自动回退raw.githubusercontent.com',async()=>{
+  const calls=[];
+  const res=await fetchRemotePresets({
+    fetcher:async url=>{
+      calls.push(url);
+      if(url.includes('cdn.jsdelivr.net'))return {ok:false,status:503,json:async()=>({})};
+      return {ok:true,status:200,json:async()=>({maintainerUidHashes:[...DEFAULT_MAINTAINER_UID_HASHES],templates:[STANDARD_TEMPLATE]})};
+    }
+  });
+  assert.equal(calls.length,2);
+  assert.match(calls[0],/^https:\/\/cdn\.jsdelivr\.net\/gh\/wrangler1024\/crossborder-userscripts@main\//);
+  assert.match(calls[1],/^https:\/\/raw\.githubusercontent\.com\/wrangler1024\/crossborder-userscripts\/main\//);
+  assert.equal(res.sourceUrl,calls[1]);
+  assert.equal(res.templates.length,1);
+});
