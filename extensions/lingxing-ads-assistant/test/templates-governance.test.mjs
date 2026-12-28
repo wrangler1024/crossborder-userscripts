@@ -305,9 +305,10 @@ test('油猴打包端到端验收：运营只读+文件导入持久化+非标准
     const dlg=s.querySelector('.tpl-dialog');
     assert.ok(dlg);
     assert.match(dlg.textContent,/自动宽泛\/关联（缺建议价梯度）/);
-    assert.match(dlg.textContent,/无建议价兜底 · 自动 \/ 商品定位/);
-    assert.match(dlg.textContent,/无建议价兜底 · 关键词/);
-    assert.match(dlg.textContent,/日预算的 1 \//);
+    assert.match(dlg.textContent,/兜底方式/);
+    assert.match(dlg.textContent,/自动\/ASIN兜底/);
+    assert.match(dlg.textContent,/关键词兜底/);
+    assert.match(dlg.textContent,/日预算 1 \//);
     assert.ok(dlg.querySelector('[data-field="kw-max-count"]'));
     assert.ok(dlg.querySelector('[data-field="target-min-count"]'));
     assert.ok(dlg.querySelector('[data-field="target-max-count"]'));
@@ -359,6 +360,54 @@ test('自定义模板可配置关键词上限与定位ASIN数量范围，并与E
   evaluateChannelIssues(wideRows[0],STANDARD_TEMPLATE);
   assert.equal(wideRows[0].channelIssues.keywords.length,1);
   assert.equal(wideRows[0].channelIssues.targets.length,1);
+});
+
+test('关键词与定位ASIN数量留空（null）表示不限制，导入、加词、创建负载与差异清单全链路生效',async()=>{
+  const {parseRows}=await import('../src/model.mjs');
+  const {addPreviewKeyword}=await import('../src/preview.mjs');
+  const unlimitedTpl=normalizeTemplate({
+    id:'unlimited-counts-v1',name:'不限数量放量模板',version:'v1.0',owner:'代圆',
+    channels:{
+      auto:{enabled:true,suffix:'自动'},
+      keywords:{enabled:true,matchType:'BROAD',maxCount:'',suffix:'手动-关键词'},
+      targets:{enabled:true,matchType:'asinExpandedFrom',minCount:null,maxCount:'',suffix:'手动-商品投放'}
+    }
+  },{source:'imported',locked:true});
+  assert.equal(unlimitedTpl.channels.keywords.maxCount,null);
+  assert.equal(unlimitedTpl.channels.targets.minCount,null);
+  assert.equal(unlimitedTpl.channels.targets.maxCount,null);
+  assert.deepEqual(validateTemplate(unlimitedTpl),[]);
+  const diffs=diffTemplate(unlimitedTpl);
+  assert.equal(diffs.some(d=>d.label==='关键词数量上限'&&d.from==='5个'&&d.to==='不限制'),true);
+  assert.equal(diffs.some(d=>d.label==='定位ASIN数量范围'&&d.from==='3–5个'&&d.to==='不限制'),true);
+
+  const kw15=Array.from({length:15},(_,i)=>`kw ${i+1}`).join('\n');
+  const asins15=Array.from({length:15},(_,i)=>`B0000002${String(i).padStart(2,'0')}`).join('\n');
+  const rows=parseRows([['店铺','主推MSKU','主推ASIN','广泛关键词','扩展ASIN'],['测试-CA','SKU-UNLIM','B000000001',kw15,asins15]],{template:unlimitedTpl});
+  assert.equal(rows[0].channelIssues.keywords.length,0);
+  assert.equal(rows[0].channelIssues.targets.length,0);
+
+  const profile={alias:'测试-CA',profile_id:'123',country:'CA',real_status:1};
+  const product={asin:'B000000001',msku:'SKU-UNLIM',title:'Item',image:'',stock:20,status:'在售',parent:''};
+  initializePreview(rows[0],profile,product,{
+    auto:[{status:'none'},{status:'none'},{status:'none'},{status:'none'}],
+    keywords:Array.from({length:15},()=>({status:'none'})),
+    targets:Array.from({length:15},()=>({status:'none'}))
+  },'2026-12-28-12:00:00','2026-12-28T04:00:00Z',unlimitedTpl);
+  assert.equal(rows[0].plan.campaigns.length,3);
+  const cands=creationCandidates(rows);
+  const kwPayload=buildCreationPayload(cands.find(c=>c.campaign.type==='BROAD'),{state:'paused',startDate:'2026-12-28'});
+  const tgtPayload=buildCreationPayload(cands.find(c=>c.campaign.type==='EXPANDED_ASIN'),{state:'paused',startDate:'2026-12-28'});
+  assert.equal(kwPayload.groups[0].campaigns[0].ad_groups[0].keywords.length,15);
+  assert.equal(tgtPayload.groups[0].campaigns[0].ad_groups[0].targets.length,15);
+
+  // Adding a 16th keyword in preview is also allowed when unlimited
+  addPreviewKeyword(rows[0],'kw 16',unlimitedTpl);
+  assert.equal(rows[0].keywords.length,16);
+
+  // Single-ASIN target also allowed when minCount is null
+  const oneAsinRows=parseRows([['店铺','主推MSKU','主推ASIN','广泛关键词','扩展ASIN'],['测试-CA','SKU-ONE','B000000001','','B000000299']],{template:unlimitedTpl});
+  assert.equal(oneAsinRows[0].channelIssues.targets.length,0);
 });
 
 test('主窗口与模板治理弹窗均支持最大化/还原，并记忆主窗口最大化偏好',async()=>{

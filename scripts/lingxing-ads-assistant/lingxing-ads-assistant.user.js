@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         领星广告创建助手
 // @namespace    https://github.com/wrangler1024/crossborder-userscripts/lingxing-ads-assistant
-// @version      0.11.3
+// @version      0.11.4
 // @description  Excel导入、库存与建议价校验、三活动预览，确认后批量创建；本地保存与备份。
 // @author       Samforo
 // @homepageURL  https://github.com/wrangler1024/crossborder-userscripts/tree/main/extensions/lingxing-ads-assistant
@@ -13,7 +13,7 @@
 // @noframes
 // @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
-// @require      https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@lingxing-ads-assistant-v0.11.3/scripts/lingxing-ads-assistant/lingxing-ads-assistant.runtime.js#sha256=0782b8b23e92c186ac19c6e14e87a0c51ae09c55612d8b6e0366c24b19acaf74
+// @require      https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@lingxing-ads-assistant-v0.11.4/scripts/lingxing-ads-assistant/lingxing-ads-assistant.runtime.js#sha256=7e12859419fdc5b8b182adfd9335f3b592e7ccc64a1d09234f3d52289a80b128
 // @updateURL    https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.meta.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js
 // ==/UserScript==

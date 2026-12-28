@@ -1,6 +1,8 @@
 # 领星广告创建助手
 
-版本：0.11.3，2026-12-28。Chrome / Ego 与油猴共用源码、模型和模板。
+版本：0.11.4，2026-12-28。Chrome / Ego 与油猴共用源码、模型和模板。
+
+0.11.4优化参数模板配置表格排版与数量限制灵活性：精简四站点兜底出价表头为单行不换行（日预算 / 竞价上限 / 兜底方式 / 自动/ASIN兜底 / 关键词兜底 / 兜底参考价）并修复未最大化窗口下「兜底方式」下拉框过窄问题；关键词最多投放数量与定位 ASIN 数量范围支持留空表示「不限制」，全链路（导入校验、预览加词、提交前校验与差异对比）同步生效。
 
 0.11.3将油猴安装更新源（`@updateURL`、`@downloadURL`、版本锁定 `@require` 运行包及「检查广告助手更新」菜单）统一切换至 jsDelivr CDN，完整保留 `#sha256=` 逐字节完整性校验，规避 `raw.githubusercontent.com` 美西节点偶发 503 限流导致的更新失败；团队模板清单 `presets.json` 同步默认走 jsDelivr，主源不可用时自动回退 `raw.githubusercontent.com`。
 
@@ -30,11 +32,11 @@
 
 0.9.2起在旧广告页`/ad_report/*`显示“广告创建助手”，点击同标签页跳新版SP页并自动打开面板。后续刷新不重复弹出；旧页只挂轻量入口，不初始化Excel、会话捕获或业务存储，不读取或创建广告。
 
-本目录是开发权威源。运营使用[油猴一键安装](https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js)，首次需安装 Tampermonkey；本地开发继续在 Ego 扩展管理中加载 `dist/extension`。0.11.3 [Chrome 安装包](https://github.com/wrangler1024/crossborder-userscripts/releases/tag/lingxing-ads-assistant-v0.11.3)随 GitHub Release 发布。适配与更新机制见 [双渠道发布](USERSCRIPT_ROADMAP.md)，当前状态见 [开发交接](HANDOFF.md)。
+本目录是开发权威源。运营使用[油猴一键安装](https://cdn.jsdelivr.net/gh/wrangler1024/crossborder-userscripts@main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js)，首次需安装 Tampermonkey；本地开发继续在 Ego 扩展管理中加载 `dist/extension`。0.11.4 [Chrome 安装包](https://github.com/wrangler1024/crossborder-userscripts/releases/tag/lingxing-ads-assistant-v0.11.4)随 GitHub Release 发布。适配与更新机制见 [双渠道发布](USERSCRIPT_ROADMAP.md)，当前状态见 [开发交接](HANDOFF.md)。
 
 支持 Excel 导入、商品及库存校验、建议竞价、当前预览编辑、本地恢复，以及确认后的批量创建。运营点击“创建广告”后，先核对活动、日期、状态和预算，再明确确认提交。导入、校验、刷新建议价和恢复预览本身不会创建广告。
 
-安装包：`dist/领星广告创建助手-v0.11.3-Chrome本地扩展.zip`；已加载本地开发目录的浏览器使用 `dist/extension`。详见[安装与使用](使用说明.md)。原生扩展不需要篡改猴；两种版本都无需 MCP、API 密钥或独立服务。
+安装包：`dist/领星广告创建助手-v0.11.4-Chrome本地扩展.zip`；已加载本地开发目录的浏览器使用 `dist/extension`。详见[安装与使用](使用说明.md)。原生扩展不需要篡改猴；两种版本都无需 MCP、API 密钥或独立服务。
 
 ## 操作流程
 

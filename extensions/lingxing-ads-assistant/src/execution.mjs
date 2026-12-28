@@ -79,8 +79,10 @@ export function validateCreationItem(item){
   const expectedDefaultBid=Math.floor(computeTemplateFallbackBase(tpl,item.country,chKey).base*100+1e-8)/100;
   if(!clean(g.name)||!validCreationText(g.name)||g.name.length>250||!validCreationText(item.msku)||!sameAmount(g.defaultBid,expectedDefaultBid)||g.products?.length!==1||g.products[0].msku!==item.msku||g.products[0].asin!==item.asin)throw new Error('广告组默认价或主推商品不一致');
   if(!Array.isArray(g.targets)||!g.targets.length)throw new Error('没有选用投放目标');
-  const maxKw=tpl.channels.keywords.maxCount??5,minTgt=tpl.channels.targets.minCount??3,maxTgt=tpl.channels.targets.maxCount??5;
-  if((c.type==='AUTO'&&g.targets.length>4)||(c.type==='BROAD'&&g.targets.length>maxKw)||(c.type==='EXPANDED_ASIN'&&(g.targets.length<minTgt||g.targets.length>maxTgt)))throw new Error('投放目标数量不符合模板要求');
+  const maxKw=tpl.channels.keywords.maxCount,minTgt=tpl.channels.targets.minCount,maxTgt=tpl.channels.targets.maxCount;
+  const kwTooMany=c.type==='BROAD'&&maxKw!==null&&maxKw!==undefined&&g.targets.length>maxKw;
+  const tgtOutOfRange=c.type==='EXPANDED_ASIN'&&((minTgt!==null&&minTgt!==undefined&&g.targets.length<minTgt)||(maxTgt!==null&&maxTgt!==undefined&&g.targets.length>maxTgt));
+  if((c.type==='AUTO'&&g.targets.length>4)||kwTooMany||tgtOutOfRange)throw new Error('投放目标数量不符合模板要求');
   const kwMatch=tpl.channels.keywords.matchType||'BROAD',targetMatch=tpl.channels.targets.matchType||'asinExpandedFrom';
   const seen=new Set();
   for(const t of g.targets){
