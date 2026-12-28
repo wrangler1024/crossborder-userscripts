@@ -1,6 +1,8 @@
 # 领星广告创建助手
 
-版本：0.11.1，2026-12-28。Chrome / Ego 与油猴共用源码、模型和模板。
+版本：0.11.2，2026-12-28。Chrome / Ego 与油猴共用源码、模型和模板。
+
+0.11.2新增窗口最大化 / 还原功能（交互与「Listing 测款诊断助手」一致）：主面板与参数模板治理弹窗右上角均提供最大化 / 还原按钮，支持铺满视口宽屏查看商品清单、竞价明细与四站模板矩阵，并自动记忆主面板最大化偏好。
 
 0.11.1根据运营主管反馈优化模板参数配置体验：在模板编辑器中开放配置「关键词最多投放数量（1–20 个）」与「定位 ASIN 数量范围（最少/最多 1–20 个）」，并与 Excel 导入校验、预览加词和创建前校验实时联动；优化无建议价兜底参数命名与输入框展示，增加「日预算的 1 / [ N ]」及本币前缀单位与表头解释，消除裸数字歧义。
 
@@ -26,11 +28,11 @@
 
 0.9.2起在旧广告页`/ad_report/*`显示“广告创建助手”，点击同标签页跳新版SP页并自动打开面板。后续刷新不重复弹出；旧页只挂轻量入口，不初始化Excel、会话捕获或业务存储，不读取或创建广告。
 
-本目录是开发权威源。运营使用[油猴一键安装](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js)，首次需安装 Tampermonkey；本地开发继续在 Ego 扩展管理中加载 `dist/extension`。0.11.1 [Chrome 安装包](https://github.com/wrangler1024/crossborder-userscripts/releases/tag/lingxing-ads-assistant-v0.11.1)随 GitHub Release 发布。适配与更新机制见 [双渠道发布](USERSCRIPT_ROADMAP.md)，当前状态见 [开发交接](HANDOFF.md)。
+本目录是开发权威源。运营使用[油猴一键安装](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js)，首次需安装 Tampermonkey；本地开发继续在 Ego 扩展管理中加载 `dist/extension`。0.11.2 [Chrome 安装包](https://github.com/wrangler1024/crossborder-userscripts/releases/tag/lingxing-ads-assistant-v0.11.2)随 GitHub Release 发布。适配与更新机制见 [双渠道发布](USERSCRIPT_ROADMAP.md)，当前状态见 [开发交接](HANDOFF.md)。
 
 支持 Excel 导入、商品及库存校验、建议竞价、当前预览编辑、本地恢复，以及确认后的批量创建。运营点击“创建广告”后，先核对活动、日期、状态和预算，再明确确认提交。导入、校验、刷新建议价和恢复预览本身不会创建广告。
 
-安装包：`dist/领星广告创建助手-v0.11.1-Chrome本地扩展.zip`；已加载本地开发目录的浏览器使用 `dist/extension`。详见[安装与使用](使用说明.md)。原生扩展不需要篡改猴；两种版本都无需 MCP、API 密钥或独立服务。
+安装包：`dist/领星广告创建助手-v0.11.2-Chrome本地扩展.zip`；已加载本地开发目录的浏览器使用 `dist/extension`。详见[安装与使用](使用说明.md)。原生扩展不需要篡改猴；两种版本都无需 MCP、API 密钥或独立服务。
 
 ## 操作流程
 
