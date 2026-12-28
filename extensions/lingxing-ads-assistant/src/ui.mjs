@@ -1,4 +1,4 @@
-import {SITES,MODEL_VERSION,APP_VERSION,MIN_ACTIVE_STOCK,resolveProfile,validateProduct,findSiblingAds,timestamp,totals,clean,channelInputs,AUTO_TYPES,AUTO_LABELS,selectedAutoTypes} from './model.mjs';
+import {SITES,MODEL_VERSION,APP_VERSION,MIN_ACTIVE_STOCK,resolveProfile,validateProduct,findSiblingAds,evaluateChannelIssues,timestamp,totals,clean,channelInputs,AUTO_TYPES,AUTO_LABELS,selectedAutoTypes} from './model.mjs';
 import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_KW_MATCH_LABELS,TEMPLATE_TARGET_MATCH_LABELS,computeTemplateFallbackBase,diffTemplate,isMaintainerHash,mergeTemplateCatalog,fetchRemotePresets} from './templates.mjs';
 import {createTemplateIcon,templateSourceBadge,openTemplateImportDialog,openTemplateManagerDialog,TEMPLATE_UI_STYLE} from './template-ui.mjs';
 import {observeSession,createClient} from './client.mjs';
@@ -39,6 +39,7 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
   function applyActiveTemplateToRecords(){
     const tpl=activeTemplate();
     for(const r of state.records){
+      evaluateChannelIssues(r,tpl);
       if(r.previewValidated){
         try{rebuildPreview(r,tpl);}catch{}
       }
@@ -220,7 +221,7 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
   function cancel({disableAuto=true}={}){state.generation++;state.controller?.abort();retryQueue.reset();if(disableAuto)state.autoRetryEnabled=false;state.running=false;state.refresh=null;state.activity=null;state.notice='已停止读取和本轮自动重试，当前预览保留。';for(const r of state.records)if(r.status==='checking')r.status='pending';render();void persistPreview();}
   function selectSheet(name){
     validationDrawer?.reset();
-    cancel({disableAuto:false});state.sheet=name;state.restored=false;try{state.records=readSheet(XLSX,state.book,name).map(r=>({...r,status:r.issues.length?'blocked':'pending'}));state.active=0;state.batchTime=timestamp();state.notice=`已读取「${name}」${state.records.length}款。${state.book.SheetNames.length>1?'文件有多个工作表，请分别选择检查；不自动合并。':''}`;}catch(e){state.records=[];state.notice=e.message;}render();void persistPreview(true);
+    cancel({disableAuto:false});state.sheet=name;state.restored=false;try{state.records=readSheet(XLSX,state.book,name,activeTemplate()).map(r=>({...r,status:r.issues.length?'blocked':'pending'}));state.active=0;state.batchTime=timestamp();state.notice=`已读取「${name}」${state.records.length}款。${state.book.SheetNames.length>1?'文件有多个工作表，请分别选择检查；不自动合并。':''}`;}catch(e){state.records=[];state.notice=e.message;}render();void persistPreview(true);
   }
   async function importFile(file){
     if(!file)return;cancel({disableAuto:false});const generation=state.generation;state.records=[];state.book=null;state.notice='正在读取Excel…';render();
@@ -486,7 +487,7 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
     const targetMatch=tpl.channels.targets.matchType||'asinExpandedFrom';
     const kwMatchShort={BROAD:'广泛',PHRASE:'词组',EXACT:'精准'}[kwMatch]||'广泛';
     const targetShort=targetMatch==='asinSameAs'?'精准ASIN':'仅扩展';
-    const label={auto:`自动 · 已选 ${chosen.length}/4 类`,keywords:`关键词 · ${kwMatchShort} ${chosen.length}/${tpl.channels.keywords.maxCount}`,targets:`商品 · ${targetShort}`}[key];
+    const label={auto:`自动 · 已选 ${chosen.length}/4 类`,keywords:`关键词 · ${kwMatchShort} ${chosen.length}/${tpl.channels.keywords.maxCount}`,targets:`商品 · ${targetShort} ${chosen.length}/${tpl.channels.targets.maxCount}`}[key];
     const number={auto:'01',keywords:'02',targets:'03'}[key];
     const section=el('section',{class:'campaign','data-channel':key},el('div',{class:'campaign-heading'},el('h3',{},el('span',{class:'campaign-number'},number),el('span',{},label)),el('span',{class:'budget'},c?`日预算 ${money(c.budget,c.currency)}`:'未纳入活动预算')));
     if(g)section.append(el('dl',{class:'names'},el('dt',{},'活动'),el('dd',{},c.name),el('dt',{},'广告组'),el('dd',{},g.name)));
@@ -522,6 +523,7 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
       if(r.editError)section.append(el('p',{class:'edit-error',role:'alert'},r.editError));
     }
     if(key==='auto')section.append(el('small',{class:'muted'},'只生成勾选的自动投放目标；全部取消时不生成自动活动。'));
+    if(key==='targets')section.append(el('small',{class:'muted'},`当前模板要求定位ASIN为 ${tpl.channels.targets.minCount}–${tpl.channels.targets.maxCount} 个；留空时不生成商品投放活动。`));
     return section;
   }
   function renderDetail(){
