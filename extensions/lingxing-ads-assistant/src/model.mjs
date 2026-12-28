@@ -1,7 +1,7 @@
 import {DETAIL_PARAMETERS} from './template-spec.mjs';
 import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_TARGET_MATCH_LABELS,normalizeTemplate,computeTemplateFallbackBase,templateSnapshotOf} from './templates.mjs';
 export const MODEL_VERSION = 'sop-20261110-preview-v4';
-export const APP_VERSION = '0.11.0';
+export const APP_VERSION = '0.11.1';
 export const MIN_ACTIVE_STOCK=10;
 export const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
 export function assertCreationStock(stock,state,minEnableStock=MIN_ACTIVE_STOCK){
@@ -43,7 +43,25 @@ export const clean = value => String(value ?? '').trim();
 export const country = value => clean(value).toUpperCase()==='GB' ? 'UK' : clean(value).toUpperCase();
 export function lines(value) { return clean(value).split(/\r?\n/).map(clean).filter(Boolean); }
 export function timestamp(date = new Date()) { const p=n=>String(n).padStart(2,'0');return `${date.getFullYear()}-${p(date.getMonth()+1)}-${p(date.getDate())}-${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`; }
-export function parseRows(matrix, {sheet='Sheet1', formulaCells=new Set(), limit=500}={}) {
+export function evaluateChannelIssues(record, template=null) {
+  const tpl=template?normalizeTemplate(template):STANDARD_TEMPLATE;
+  const maxKw=tpl.channels?.keywords?.maxCount??5;
+  const minTgt=tpl.channels?.targets?.minCount??3;
+  const maxTgt=tpl.channels?.targets?.maxCount??5;
+  const keepFormula=arr=>(Array.isArray(arr)?arr:[]).filter(msg=>/含公式/.test(msg));
+  const kwIssues=keepFormula(record.channelIssues?.keywords);
+  const tgtIssues=keepFormula(record.channelIssues?.targets);
+  if(record.keywords.length>maxKw) kwIssues.push(maxKw===5?'广泛关键词应为1–5个，一行一个；留空则跳过':`关键词应为1–${maxKw}个，一行一个；留空则跳过`);
+  if(record.targets.length&&(record.targets.length<minTgt||record.targets.length>maxTgt)) tgtIssues.push(minTgt===3&&maxTgt===5?'扩展ASIN应为3–5个，一行一个；留空则跳过':`定位ASIN应为${minTgt}–${maxTgt}个，一行一个；留空则跳过`);
+  if(record.keywords.some(v=>v.length>80)) kwIssues.push('关键词过长，请核对是否粘贴了整段标题');
+  if(new Set(record.keywords.map(v=>v.toLocaleLowerCase())).size!==record.keywords.length) kwIssues.push('关键词重复，请去重');
+  if(record.targets.some(v=>!/^[A-Z0-9]{10}$/.test(v))) tgtIssues.push('竞品ASIN格式错误');
+  if(new Set(record.targets).size!==record.targets.length) tgtIssues.push('扩展ASIN重复，请去重');
+  if(record.targets.includes(record.asin)) tgtIssues.push('扩展清单包含主推商品自身');
+  record.channelIssues={keywords:kwIssues,targets:tgtIssues};
+  return record.channelIssues;
+}
+export function parseRows(matrix, {sheet='Sheet1', formulaCells=new Set(), limit=500, template=null}={}) {
   const headIndex=matrix.findIndex(r=>r.some(v=>clean(v)));
   if(headIndex<0) throw new Error('工作表为空');
   const header=matrix[headIndex].map(v=>clean(v).toUpperCase());
@@ -75,13 +93,7 @@ export function parseRows(matrix, {sheet='Sheet1', formulaCells=new Set(), limit
     data.asin=data.asin.toUpperCase();
     if(!/^[A-Z0-9]{10}$/.test(data.asin)) data.issues.push('主推ASIN应为10位字母数字');
     data.keywords=lines(data.keywords);data.targets=lines(data.targets).map(v=>v.toUpperCase());
-    if(data.keywords.length>5) data.channelIssues.keywords.push('广泛关键词应为1–5个，一行一个；留空则跳过');
-    if(data.targets.length&&(data.targets.length<3||data.targets.length>5)) data.channelIssues.targets.push('扩展ASIN应为3–5个，一行一个；留空则跳过');
-    if(data.keywords.some(v=>v.length>80)) data.channelIssues.keywords.push('关键词过长，请核对是否粘贴了整段标题');
-    if(new Set(data.keywords.map(v=>v.toLocaleLowerCase())).size!==data.keywords.length) data.channelIssues.keywords.push('关键词重复，请去重');
-    if(data.targets.some(v=>!/^[A-Z0-9]{10}$/.test(v))) data.channelIssues.targets.push('竞品ASIN格式错误');
-    if(new Set(data.targets).size!==data.targets.length) data.channelIssues.targets.push('扩展ASIN重复，请去重');
-    if(data.targets.includes(data.asin)) data.channelIssues.targets.push('扩展清单包含主推商品自身');
+    evaluateChannelIssues(data,template);
     data.parameters={};
     for(const p of parameterCols){
       if(p.index<0)continue;

@@ -84,7 +84,7 @@ test('自定义模板支持AE/AU 1/8缺价备用与精准放量收割，平台�
   },{source:'imported',locked:true});
   assert.deepEqual(validateTemplate(trial),[]);
   const diffs=diffTemplate(trial,'AE');
-  assert.equal(diffs.some(d=>d.label==='AE关键词缺价备用'&&d.to.includes('1.25')),true);
+  assert.equal(diffs.some(d=>d.label==='AE无建议价兜底(关键词)'&&d.to.includes('1.25')),true);
   assert.deepEqual(diffTemplate(trial,'CA'),[]);
 
   const rec=makeRecord();
@@ -255,7 +255,7 @@ test('油猴打包端到端验收：运营只读+文件导入持久化+非标准
     fInput.dispatchEvent(new ops.w.Event('change'));
     await waitFor(()=>Boolean(impDlg.querySelector('.tpl-import-card')));
     assert.match(impDlg.textContent,/CA 1\/8 试投模板/);
-    assert.match(impDlg.textContent,/CA关键词缺价备用/);
+    assert.match(impDlg.textContent,/CA无建议价兜底\(关键词\)/);
     // Confirm import
     const btns=[...impDlg.querySelectorAll('button')];
     btns.find(b=>b.textContent.includes('确认导入并选用')).click();
@@ -305,6 +305,12 @@ test('油猴打包端到端验收：运营只读+文件导入持久化+非标准
     const dlg=s.querySelector('.tpl-dialog');
     assert.ok(dlg);
     assert.match(dlg.textContent,/自动宽泛\/关联（缺建议价梯度）/);
+    assert.match(dlg.textContent,/无建议价兜底 · 自动 \/ 商品定位/);
+    assert.match(dlg.textContent,/无建议价兜底 · 关键词/);
+    assert.match(dlg.textContent,/日预算的 1 \//);
+    assert.ok(dlg.querySelector('[data-field="kw-max-count"]'));
+    assert.ok(dlg.querySelector('[data-field="target-min-count"]'));
+    assert.ok(dlg.querySelector('[data-field="target-max-count"]'));
     assert.equal(dlg.textContent.includes('复制仓库配置'),false);
     assert.match(dlg.textContent,/导出模板文件/);
     assert.match(dlg.textContent,/基于当前复制新建/);
@@ -313,4 +319,44 @@ test('油猴打包端到端验收：运营只读+文件导入持久化+非标准
     s.querySelector('#tpl-sync-btn').click();
     await waitFor(()=>s.querySelector('#notice-message').textContent.includes('已同步团队仓库模板'));
   }finally{lead.dom.window.close();}
+});
+
+test('自定义模板可配置关键词上限与定位ASIN数量范围，并与Excel导入及切换模板实时联动',async()=>{
+  const {parseRows,evaluateChannelIssues}=await import('../src/model.mjs');
+  const wideTpl=normalizeTemplate({
+    id:'wide-limits-v1',name:'多词多ASIN模板',version:'v1.0',owner:'代圆',
+    channels:{
+      auto:{enabled:true,suffix:'自动'},
+      keywords:{enabled:true,matchType:'BROAD',maxCount:10,suffix:'手动-关键词'},
+      targets:{enabled:true,matchType:'asinExpandedFrom',minCount:1,maxCount:10,suffix:'手动-商品投放'}
+    }
+  },{source:'imported',locked:true});
+  assert.deepEqual(validateTemplate(wideTpl),[]);
+  const diffs=diffTemplate(wideTpl);
+  assert.equal(diffs.some(d=>d.label==='关键词数量上限'&&d.from==='5个'&&d.to==='10个'),true);
+  assert.equal(diffs.some(d=>d.label==='定位ASIN数量范围'&&d.from==='3–5个'&&d.to==='1–10个'),true);
+
+  const kw8=Array.from({length:8},(_,i)=>`keyword ${i+1}`).join('\n');
+  const asins8=Array.from({length:8},(_,i)=>`B00000010${i}`).join('\n');
+  const matrix=[['店铺','主推MSKU','主推ASIN','广泛关键词','扩展ASIN'],['测试-CA','SKU-WIDE','B000000001',kw8,asins8]];
+
+  // Under standard template (max 5 / 3-5): both channels flagged
+  const stdRows=parseRows(matrix);
+  assert.equal(stdRows[0].channelIssues.keywords.length,1);
+  assert.equal(stdRows[0].channelIssues.targets.length,1);
+
+  // Switch to wideTpl -> dynamically clears count errors without re-importing Excel
+  evaluateChannelIssues(stdRows[0],wideTpl);
+  assert.equal(stdRows[0].channelIssues.keywords.length,0);
+  assert.equal(stdRows[0].channelIssues.targets.length,0);
+
+  // Direct import under wideTpl passes cleanly
+  const wideRows=parseRows(matrix,{template:wideTpl});
+  assert.equal(wideRows[0].channelIssues.keywords.length,0);
+  assert.equal(wideRows[0].channelIssues.targets.length,0);
+
+  // Switch back to standard template -> immediately flags count limit again
+  evaluateChannelIssues(wideRows[0],STANDARD_TEMPLATE);
+  assert.equal(wideRows[0].channelIssues.keywords.length,1);
+  assert.equal(wideRows[0].channelIssues.targets.length,1);
 });

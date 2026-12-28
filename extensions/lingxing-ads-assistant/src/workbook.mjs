@@ -8,14 +8,14 @@ export function readWorkbook(XLSX,bytes,name='input.xlsx') {
   if(!book.SheetNames.length)throw new Error('没有可读取的工作表');
   return book;
 }
-export function readSheet(XLSX,book,sheetName) {
+export function readSheet(XLSX,book,sheetName,template=null) {
   const sheet=book.Sheets[sheetName];if(!sheet)throw new Error('工作表不存在');
   const declared=sheet['!fullref']||sheet['!ref'];
   if(declared&&XLSX.utils.decode_range(declared).e.r>=505)throw new Error('工作表超过500款，请分批或清理多余格式行');
   const formulas=new Set();
   for(const [address,cell] of Object.entries(sheet))if(!address.startsWith('!')&&cell.f){const p=XLSX.utils.decode_cell(address);formulas.add(`${p.r}:${p.c}`)}
   const matrix=XLSX.utils.sheet_to_json(sheet,{header:1,raw:false,defval:'',blankrows:true});
-  return parseRows(matrix,{sheet:sheetName,formulaCells:formulas});
+  return parseRows(matrix,{sheet:sheetName,formulaCells:formulas,template});
 }
 export function templateWorkbook(XLSX) {
   const book=XLSX.utils.book_new();const sheet=XLSX.utils.aoa_to_sheet([HEADERS]);

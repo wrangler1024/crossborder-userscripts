@@ -264,13 +264,23 @@ export function diffTemplate(tpl,focusSite=null){
   if(tpl.channels?.auto?.enabled!==std.channels.auto.enabled)diffs.push({label:'自动广告渠道',from:'开启',to:tpl.channels.auto.enabled?'开启':'关闭'});
   if(tpl.channels?.keywords?.enabled!==std.channels.keywords.enabled){
     diffs.push({label:'关键词渠道',from:'开启',to:tpl.channels.keywords.enabled?'开启':'关闭'});
-  }else if(tpl.channels?.keywords?.matchType!==std.channels.keywords.matchType){
-    diffs.push({label:'关键词匹配',from:TEMPLATE_KW_MATCH_LABELS[std.channels.keywords.matchType],to:TEMPLATE_KW_MATCH_LABELS[tpl.channels.keywords.matchType]});
+  }else{
+    if(tpl.channels?.keywords?.matchType!==std.channels.keywords.matchType){
+      diffs.push({label:'关键词匹配',from:TEMPLATE_KW_MATCH_LABELS[std.channels.keywords.matchType],to:TEMPLATE_KW_MATCH_LABELS[tpl.channels.keywords.matchType]});
+    }
+    if(Number(tpl.channels?.keywords?.maxCount)!==Number(std.channels.keywords.maxCount)){
+      diffs.push({label:'关键词数量上限',from:`${std.channels.keywords.maxCount}个`,to:`${tpl.channels.keywords.maxCount}个`});
+    }
   }
   if(tpl.channels?.targets?.enabled!==std.channels.targets.enabled){
     diffs.push({label:'商品定位渠道',from:'开启',to:tpl.channels.targets.enabled?'开启':'关闭'});
-  }else if(tpl.channels?.targets?.matchType!==std.channels.targets.matchType){
-    diffs.push({label:'商品定位方式',from:TEMPLATE_TARGET_MATCH_LABELS[std.channels.targets.matchType],to:TEMPLATE_TARGET_MATCH_LABELS[tpl.channels.targets.matchType]});
+  }else{
+    if(tpl.channels?.targets?.matchType!==std.channels.targets.matchType){
+      diffs.push({label:'商品定位方式',from:TEMPLATE_TARGET_MATCH_LABELS[std.channels.targets.matchType],to:TEMPLATE_TARGET_MATCH_LABELS[tpl.channels.targets.matchType]});
+    }
+    if(Number(tpl.channels?.targets?.minCount)!==Number(std.channels.targets.minCount)||Number(tpl.channels?.targets?.maxCount)!==Number(std.channels.targets.maxCount)){
+      diffs.push({label:'定位ASIN数量范围',from:`${std.channels.targets.minCount}–${std.channels.targets.maxCount}个`,to:`${tpl.channels.targets.minCount}–${tpl.channels.targets.maxCount}个`});
+    }
   }
   if(Math.abs(tpl.bidRules.autoCloseSubMult-std.bidRules.autoCloseSubMult)>1e-6||Math.abs(tpl.bidRules.autoLooseCompMult-std.bidRules.autoLooseCompMult)>1e-6){
     diffs.push({label:'自动建议价倍率',from:`${Math.round(std.bidRules.autoCloseSubMult*100)}%/${Math.round(std.bidRules.autoLooseCompMult*100)}%`,to:`${Math.round(tpl.bidRules.autoCloseSubMult*100)}%/${Math.round(tpl.bidRules.autoLooseCompMult*100)}%`});
@@ -288,9 +298,9 @@ export function diffTemplate(tpl,focusSite=null){
     if(Math.abs(a.budget-b.budget)>1e-6)diffs.push({label:`${code}日预算`,from:`${cur} ${b.budget}`,to:`${cur} ${a.budget}`});
     if(Math.abs(a.maxBid-b.maxBid)>1e-6)diffs.push({label:`${code}安全上限`,from:`${cur} ${b.maxBid.toFixed(2)}`,to:`${cur} ${a.maxBid.toFixed(2)}`});
     const fbA=computeTemplateFallbackBase(tpl,code,'auto'),fbB=computeTemplateFallbackBase(std,code,'auto');
-    if(Math.abs(fbA.base-fbB.base)>1e-6||a.fallbackMode!==b.fallbackMode)diffs.push({label:`${code}通用备用价`,from:`${fbB.label}(${tplRound2Down(fbB.base).toFixed(2)})`,to:`${fbA.label}(${tplRound2Down(fbA.base).toFixed(2)})`});
+    if(Math.abs(fbA.base-fbB.base)>1e-6||a.fallbackMode!==b.fallbackMode)diffs.push({label:`${code}无建议价兜底(自动/ASIN)`,from:`${fbB.label}(${tplRound2Down(fbB.base).toFixed(2)})`,to:`${fbA.label}(${tplRound2Down(fbA.base).toFixed(2)})`});
     const kwA=computeTemplateFallbackBase(tpl,code,'keywords'),kwB=computeTemplateFallbackBase(std,code,'keywords');
-    if(Math.abs(kwA.base-kwB.base)>1e-6||(a.fallbackMode==='budget_div'&&a.kwFallbackDivisor!==b.kwFallbackDivisor))diffs.push({label:`${code}关键词缺价备用`,from:`${kwB.label}(${tplRound2Down(kwB.base).toFixed(2)})`,to:`${kwA.label}(${tplRound2Down(kwA.base).toFixed(2)})`});
+    if(Math.abs(kwA.base-kwB.base)>1e-6||(a.fallbackMode==='budget_div'&&a.kwFallbackDivisor!==b.kwFallbackDivisor))diffs.push({label:`${code}无建议价兜底(关键词)`,from:`${kwB.label}(${tplRound2Down(kwB.base).toFixed(2)})`,to:`${kwA.label}(${tplRound2Down(kwA.base).toFixed(2)})`});
   }
   return diffs;
 }
