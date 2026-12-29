@@ -496,3 +496,78 @@ test('远端模板清单默认走广州Nginx并在主源异常时依次回退jsD
   assert.equal(res.sourceUrl,calls[2]);
   assert.equal(res.templates.length,1);
 });
+
+test('空状态四站概览表与“下载详细模板”实时跟随当前自定义模板，不再硬编码十分之一',async()=>{
+  const runtime=await fs.readFile(new URL('../../../scripts/lingxing-ads-assistant/lingxing-ads-assistant.runtime.js',import.meta.url),'utf8');
+  const user=await fs.readFile(new URL('../../../scripts/lingxing-ads-assistant/lingxing-ads-assistant.user.js',import.meta.url),'utf8');
+  const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'https://ads.lingxing.com/amazon/list-sp',runScripts:'outside-only',pretendToBeVisual:true});
+  try{
+    const w=dom.window;
+    Object.defineProperty(w,'crypto',{value:webcrypto});
+    Object.assign(w,{unsafeWindow:w,TextEncoder,Blob,indexedDB:new IDBFactory(),structuredClone,GM_registerMenuCommand:()=>{}});
+    Object.defineProperty(w.navigator,'locks',{value:{request:(_n,_o,fn)=>fn()}});
+    w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+    w.HTMLDialogElement.prototype.close=function(){this.open=false;};
+    const downloads=[];
+    w.URL.createObjectURL=blob=>{downloads.push({blob});return 'blob:mock-'+downloads.length;};
+    w.URL.revokeObjectURL=()=>{};
+    const origClick=w.HTMLAnchorElement.prototype.click;
+    w.HTMLAnchorElement.prototype.click=function(){if(downloads.length)downloads[downloads.length-1].filename=this.download;return origClick.call(this);};
+    installMockERP(w,{stock:20});
+    w.eval(runtime);w.eval(user);
+    await waitFor(()=>w.document.getElementById('lingxing-ad-preview-assistant'));
+    const x=new w.XMLHttpRequest();x.open('POST','https://gw.lingxingerp.com/pb-newad-web/v2/common/common_list/common_list/get_profile_list');
+    x.setRequestHeader('auth-token','tok-wz');x.setRequestHeader('x-ak-company-id','company-1');x.setRequestHeader('x-ak-uid','11513297');x.setRequestHeader('x-ak-zid','157508');x.send();
+    const s=w.document.getElementById('lingxing-ad-preview-assistant').shadowRoot;
+    await waitFor(()=>!s.querySelector('#backup-import').disabled);
+    s.querySelector('.dock-handle').click();
+
+    // Standard template empty state
+    assert.match(s.querySelector('#detail .empty').textContent,/AUD 0\.40（日预算÷10）/);
+    // Import AU 1/7 custom template
+    const auTpl=normalizeTemplate({
+      id:'au-wz-1-7',name:'澳洲1-7模板',version:'v1.0',owner:'魏正',
+      channels:{auto:{enabled:true,suffix:'自动'},keywords:{enabled:true,matchType:'BROAD',maxCount:null,suffix:'手动-关键词'},targets:{enabled:true,matchType:'asinExpandedFrom',minCount:null,maxCount:null,suffix:'手动-商品投放'}},
+      bidRules:{autoCloseSubMult:0.9,autoLooseCompMult:0.75,autoLooseCompFallbackMult:0.9,keywordMult:0.9,targetMult:0.9},
+      sites:{AU:{budget:4,maxBid:0.7,fallbackMode:'budget_div',fallbackDivisor:7,kwFallbackDivisor:7}}
+    });
+    const fileText=JSON.stringify(serializeTemplatePackage(auTpl));
+    s.querySelector('#tpl-import-btn').click();
+    const impDlg=s.querySelector('.tpl-import-dialog');
+    const fInput=impDlg.querySelector('input[type=file]');
+    Object.defineProperty(fInput,'files',{value:[{name:'au-wz.json',type:'application/json',text:async()=>fileText}]});
+    fInput.dispatchEvent(new w.Event('change'));
+    await waitFor(()=>Boolean(impDlg.querySelector('.tpl-import-card')));
+    [...impDlg.querySelectorAll('button')].find(b=>b.textContent.includes('确认导入并选用')).click();
+
+    // Empty state table immediately updates to AU 0.57 (budget/7), maxBid 0.70, 90% fallback gradient, unlimited counts
+    const emptyText=s.querySelector('#detail .empty').textContent;
+    assert.match(emptyText,/澳洲1-7模板/);
+    assert.match(emptyText,/AUD 0\.57（日预算÷7）/);
+    assert.match(emptyText,/AUD 0\.70/);
+    assert.match(emptyText,/缺建议价梯度×90%/);
+    assert.match(emptyText,/不限制数量/);
+
+    // Click download template -> dynamically generated xlsx synced to AU 1/7 template
+    s.querySelector('#download-template').click();
+    assert.equal(downloads.length,1);
+    assert.equal(downloads[0].filename,'广告创建详细参数模板-澳洲1-7模板.xlsx');
+    const buf=new Uint8Array(await downloads[0].blob.arrayBuffer());
+    const book=XLSX.read(buf,{type:'array'});
+    assert.deepEqual(book.SheetNames,['广告导入','默认参数']);
+    assert.equal(book.Sheets['广告导入'].I2.v,'按当前模板');
+    const sheet2Text=XLSX.utils.sheet_to_json(book.Sheets['默认参数'],{header:1}).flat().join(' ');
+    assert.match(sheet2Text,/澳洲1-7模板/);
+    assert.match(sheet2Text,/0\.57（日预算÷7）/);
+
+    // Switch back to standard template -> empty state & static download both reflect standard template without "预算÷10"
+    s.querySelector('#tpl-back-std').click();
+    assert.match(s.querySelector('#detail .empty').textContent,/AUD 0\.40（日预算÷10）/);
+    s.querySelector('#download-template').click();
+    assert.equal(downloads.length,2);
+    assert.equal(downloads[1].filename,'广告创建详细参数模板.xlsx');
+    const stdBuf=new Uint8Array(await downloads[1].blob.arrayBuffer());
+    const stdBook=XLSX.read(stdBuf,{type:'array'});
+    assert.equal(stdBook.Sheets['广告导入'].I2.v,'按当前模板');
+  }finally{dom.window.close();}
+});

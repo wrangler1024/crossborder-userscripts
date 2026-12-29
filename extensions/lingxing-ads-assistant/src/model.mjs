@@ -1,7 +1,7 @@
 import {DETAIL_PARAMETERS} from './template-spec.mjs';
 import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_TARGET_MATCH_LABELS,normalizeTemplate,computeTemplateFallbackBase,templateSnapshotOf,formatTemplateTargetRange} from './templates.mjs';
 export const MODEL_VERSION = 'sop-20261110-preview-v4';
-export const APP_VERSION = '0.11.5';
+export const APP_VERSION = '0.11.6';
 export const MIN_ACTIVE_STOCK=10;
 export const validSellableStock=value=>typeof value==='number'&&Number.isInteger(value)&&value>=0;
 export function assertCreationStock(stock,state,minEnableStock=MIN_ACTIVE_STOCK){
@@ -102,7 +102,7 @@ export function parseRows(matrix, {sheet='Sheet1', formulaCells=new Set(), limit
       const value=clean(row[p.index]);data.parameters[p.name]=value;
       if(formulaCells.has(`${index}:${p.index}`)){data.issues.push(`${p.name}含公式，请恢复默认值或留空`);continue;}
       if(!value)continue;
-      if(!p.allowed.some(v=>v.toUpperCase()===value.toUpperCase()))data.issues.push(p.allowed.length?`${p.name}=${value}与首轮默认模型不符，请填写“${p.value}”或留空`:`${p.name}是类目或精准活动保留列，本轮请留空`);
+      if(!p.allowed.some(v=>v.toUpperCase()===value.toUpperCase()))data.issues.push(p.allowed.length?`${p.name}=${value}与当前模板/默认模型不符，请在插件内选择参数模板，此处保留“${p.value}”或留空`:`${p.name}是类目或精准活动保留列，本轮请留空`);
     }
     records.push(data);
   }

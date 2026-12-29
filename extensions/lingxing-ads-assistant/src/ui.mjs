@@ -1,13 +1,13 @@
 import {SITES,MODEL_VERSION,APP_VERSION,MIN_ACTIVE_STOCK,resolveProfile,validateProduct,findSiblingAds,evaluateChannelIssues,timestamp,totals,clean,channelInputs,AUTO_TYPES,AUTO_LABELS,selectedAutoTypes} from './model.mjs';
-import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_STRATEGY_LABELS,TEMPLATE_KW_MATCH_LABELS,TEMPLATE_TARGET_MATCH_LABELS,computeTemplateFallbackBase,diffTemplate,isMaintainerHash,mergeTemplateCatalog,fetchRemotePresets,formatTemplateTargetRange} from './templates.mjs';
+import {STANDARD_TEMPLATE,STANDARD_TEMPLATE_ID,TEMPLATE_SITE_ORDER,TEMPLATE_CURRENCIES,TEMPLATE_STRATEGY_LABELS,TEMPLATE_KW_MATCH_LABELS,TEMPLATE_TARGET_MATCH_LABELS,computeTemplateFallbackBase,diffTemplate,isMaintainerHash,mergeTemplateCatalog,fetchRemotePresets,formatTemplateTargetRange} from './templates.mjs';
 import {createTemplateIcon,templateSourceBadge,openTemplateImportDialog,openTemplateManagerDialog,TEMPLATE_UI_STYLE} from './template-ui.mjs';
 import {observeSession,createClient} from './client.mjs';
-import {initializePreview,finalPreviewPlans,previewValues,previewQuote,previewTargetBid,addPreviewKeyword,removePreviewKeyword,selectPreviewAuto,togglePreviewHighBid,applyPreviewQuotes,failPreviewQuotes} from './preview.mjs';
+import {initializePreview,rebuildPreview,finalPreviewPlans,previewValues,previewQuote,previewTargetBid,addPreviewKeyword,removePreviewKeyword,selectPreviewAuto,togglePreviewHighBid,applyPreviewQuotes,failPreviewQuotes} from './preview.mjs';
 import {refreshGroupValues,quoteHealth,productImageUrl} from './refresh.mjs';
 import {createRetryQueue} from './retry.mjs';
 import {previewSnapshot,restorePreview,previewScope,extensionDraftTransport,createDraftStore} from './persistence.mjs';
 import {openExecutionDialog,EXECUTION_STYLE} from './execution-ui.mjs';
-import {readWorkbook,readSheet,templateWorkbook,previewCsv,previewDocument} from './workbook.mjs';
+import {readWorkbook,readSheet,detailedTemplateWorkbook,detailTemplateFilename,previewCsv,previewDocument} from './workbook.mjs';
 import {DETAIL_TEMPLATE_FILENAME} from './template-spec.mjs';
 import {mountEdgeLauncher,LAUNCHER_STYLE} from './launcher.mjs';
 import {createAssistantGlyph} from './navigation.mjs';
@@ -532,7 +532,30 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
   }
   function renderDetail(){
     const container=shadow.querySelector('#detail');container.replaceChildren();const r=state.records[state.active];
-    if(!r){container.append(el('div',{class:'empty'},el('h2',{},'先做自动，按需补充手动渠道'),el('p',{},'店铺、主推MSKU和主推ASIN必填。只填商品信息，预览一个自动活动；填写有效关键词或扩展ASIN，再增加对应活动。'),table(['站点','单活动预算','默认／备用价','安全竞价上限'],Object.entries(SITES).map(([c,v])=>[c,money(v.budget,v.currency),money(v.budget/10,v.currency),money(v.maxBid,v.currency)])),el('p',{class:'muted'},'详细模板前五列手填，其余保留默认。自动投放默认紧密/同类下限×90%、宽泛/关联下限×75%；超上限自动封顶并支持单目标放行。广泛词选填1–5个，扩展ASIN选填3–5个；单元格内每行一个。')));return;}
+    if(!r){
+      const tpl=activeTemplate();
+      const round2Down=v=>Math.floor(Number(v)*100+1e-8)/100;
+      const pct=v=>Math.round(Number(v)*100);
+      const kwMatchLabel=TEMPLATE_KW_MATCH_LABELS[tpl.channels.keywords.matchType]||'广泛匹配';
+      const tgtMatchLabel=TEMPLATE_TARGET_MATCH_LABELS[tpl.channels.targets.matchType]||'扩展定位';
+      const kwLimitText=tpl.channels.keywords.maxCount===null?'不限制数量':`选填1–${tpl.channels.keywords.maxCount}个`;
+      const tgtLimitText=formatTemplateTargetRange(tpl.channels.targets.minCount??null,tpl.channels.targets.maxCount??null);
+      const strategyLabel=TEMPLATE_STRATEGY_LABELS[tpl.strategy]||'动态竞价-只降低';
+      const siteTableRows=TEMPLATE_SITE_ORDER.map(code=>{
+        const s=tpl.sites[code],cur=TEMPLATE_CURRENCIES[code];
+        const fbAuto=computeTemplateFallbackBase(tpl,code,'auto');
+        const fbKw=computeTemplateFallbackBase(tpl,code,'keywords');
+        return [code,money(s.budget,cur),`${money(round2Down(fbAuto.base),cur)}（${fbAuto.label}）`,`${money(round2Down(fbKw.base),cur)}（${fbKw.label}）`,money(s.maxBid,cur)];
+      });
+      container.append(el('div',{class:'empty'},
+        el('h2',{},'先做自动，按需补充手动渠道'),
+        el('p',{},'店铺、主推MSKU和主推ASIN必填。只填商品信息，预览一个自动活动；填写有效关键词或扩展ASIN，再增加对应活动。'),
+        el('p',{class:'muted'},`当前生效参数模板：${tpl.name}（${tpl.version}） · ${strategyLabel}`),
+        table(['站点','单活动预算','自动/ASIN兜底价','关键词兜底价','安全竞价上限'],siteTableRows),
+        el('p',{class:'muted'},`详细模板前五列手填，右侧参数列保留「按当前模板」或留空即可（上传后一律以当前选中模板生效，无需手改 Excel 参数列）。当前模板：自动紧密/同类下限×${pct(tpl.bidRules.autoCloseSubMult)}%、宽泛/关联下限×${pct(tpl.bidRules.autoLooseCompMult)}%（缺建议价梯度×${pct(tpl.bidRules.autoLooseCompFallbackMult)}%）；超上限自动封顶并支持单目标放行；${kwMatchLabel}词${kwLimitText}，${tgtMatchLabel}ASIN ${tgtLimitText}；单元格内每行一个。`)
+      ));
+      return;
+    }
     container.append(el('div',{class:'detail-heading'},el('div',{},el('div',{class:'eyebrow'},`${r.site} · ${r.sheet} 第${r.row}行`),el('h2',{},r.msku),el('p',{class:'muted'},r.asin))));
     const errors=[...r.issues,...(r.error?[r.error]:[])];if(errors.length)container.append(el('div',{class:'message error'},el('b',{},'待处理'),el('ul',{},errors.map(s=>el('li',{},s)))));
     if(r.product){
@@ -634,7 +657,12 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
         )
       ),
       el('div',{class:'toolbar'},el('label',{class:'upload'},file),sheet,
-        el('button',{onclick:()=>download(templateBase64?Uint8Array.from(win.atob(templateBase64),c=>c.charCodeAt(0)):XLSX.write(templateWorkbook(XLSX),{type:'array',bookType:'xlsx',compression:true}),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',DETAIL_TEMPLATE_FILENAME)},'下载详细模板'),
+        el('button',{id:'download-template',onclick:()=>{
+          const tpl=activeTemplate();
+          const useStatic=templateBase64&&tpl.id===STANDARD_TEMPLATE_ID;
+          const bytes=useStatic?Uint8Array.from(win.atob(templateBase64),c=>c.charCodeAt(0)):XLSX.write(detailedTemplateWorkbook(XLSX,tpl),{type:'array',bookType:'xlsx',compression:true});
+          download(bytes,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',detailTemplateFilename(tpl));
+        }},'下载详细模板'),
         el('button',{id:'run',class:'primary',onclick:run},'校验并生成预览'),el('button',{id:'cancel',onclick:()=>cancel(),hidden:true},'停止'),
         el('label',{class:'auto-retry-switch',title:'校验后自动重试失败或缺少建议价的组，每组最多3次'},el('input',{id:'auto-retry',type:'checkbox',checked:true,onchange:e=>toggleAutomaticRetry(e.target.checked)}),'自动重试建议价'),
         el('button',{id:'json',onclick:()=>download(JSON.stringify(previewDocument(state.records),null,2),'application/json','广告创建预览.json')},'导出JSON'),

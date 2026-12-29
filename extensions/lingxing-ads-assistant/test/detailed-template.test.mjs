@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import {createRequire} from 'node:module';
 import {DETAIL_HEADERS,DETAIL_PARAMETERS,detailDefaultRow} from '../src/template-spec.mjs';
 import {parseRows,buildPlan,SITES} from '../src/model.mjs';
-import {readWorkbook,readSheet} from '../src/workbook.mjs';
+import {readWorkbook,readSheet,detailedTemplateWorkbook,detailTemplateFilename} from '../src/workbook.mjs';
+import {normalizeTemplate,STANDARD_TEMPLATE} from '../src/templates.mjs';
 const XLSX=createRequire(import.meta.url)('../vendor/xlsx.full.min.cjs');
 const targets='B000000002\nB000000003\nB000000004';
 const row=()=>{const r=detailDefaultRow();r.splice(0,5,'测试-CA','SKU-A','B000000001','curtain brackets',targets);return r;};
@@ -56,9 +57,41 @@ test('交付的真实Excel可导入，填前五列就生成完整三活动',()=>
   const bytes=fs.readFileSync(new URL('../assets/广告创建详细参数模板.xlsx',import.meta.url));
   const book=readWorkbook(XLSX,bytes,'template.xlsx');
   assert.deepEqual(book.SheetNames,['广告导入','默认参数']);
+  assert.equal(book.Sheets['广告导入'].I2.v,'按当前模板');
   assert.deepEqual(readSheet(XLSX,book,'广告导入'),[]);
   XLSX.utils.sheet_add_aoa(book.Sheets['广告导入'],[row().slice(0,5)],{origin:'A2'});
   const [r]=readSheet(XLSX,book,'广告导入');assert.deepEqual(r.issues,[]);
   const p=buildPlan(r,{alias:r.site,profile_id:'123',country:'CA'},{msku:r.msku,asin:r.asin,stock:20},quotes(r),'t');
   assert.deepEqual(p.campaigns.map(c=>c.type),['AUTO','BROAD','EXPANDED_ASIN']);
+});
+test('兼容旧版含“预算÷10”历史表格，且自定义模板下动态导出Excel同步展示自定义参数',()=>{
+  const legacyRow=['测试-AU','SKU-AU-1','B000000001','test kw',targets,'仅降低','YES','按站点','预算÷10','自动计算','自动计算','自动计算','默认','默认','默认','仅预览','','','','','','',''];
+  const auTpl=normalizeTemplate({
+    id:'au-1-7-test',name:'澳洲 1/7 放量模板',version:'v1.2',owner:'魏正',
+    bidRules:{autoCloseSubMult:0.9,autoLooseCompMult:0.75,autoLooseCompFallbackMult:0.9,keywordMult:0.9,targetMult:0.9},
+    sites:{AU:{budget:4,maxBid:0.7,fallbackMode:'budget_div',fallbackDivisor:7,kwFallbackDivisor:7}}
+  },{source:'draft',locked:false});
+  const [legacyRec]=parseRows([DETAIL_HEADERS,legacyRow],{template:auTpl});
+  assert.deepEqual(legacyRec.issues,[]);
+  const noQuotes={auto:Array.from({length:4},()=>({status:'none'})),keywords:[{status:'none'}],targets:legacyRec.targets.map(()=>({status:'none'}))};
+  const legacyPlan=buildPlan(legacyRec,{alias:'测试-AU',profile_id:'456',country:'AU'},{msku:legacyRec.msku,asin:legacyRec.asin,stock:20},noQuotes,'t','2026-12-29T04:00:00Z',auTpl);
+  assert.equal(legacyPlan.campaigns[0].groups[0].defaultBid,0.57);
+  assert.equal(legacyPlan.campaigns[0].groups[0].targets.find(t=>t.type==='CLOSE_MATCH').bid,0.57);
+  assert.equal(legacyPlan.campaigns[0].groups[0].targets.find(t=>t.type==='LOOSE_MATCH').bid,0.51);
+
+  assert.equal(detailTemplateFilename(STANDARD_TEMPLATE),'广告创建详细参数模板.xlsx');
+  assert.equal(detailTemplateFilename(auTpl),'广告创建详细参数模板-澳洲-17-放量模板.xlsx');
+  const dynBook=detailedTemplateWorkbook(XLSX,auTpl);
+  const dynBytes=XLSX.write(dynBook,{type:'array',bookType:'xlsx',compression:true});
+  const parsed=readWorkbook(XLSX,dynBytes,detailTemplateFilename(auTpl));
+  assert.deepEqual(parsed.SheetNames,['广告导入','默认参数']);
+  assert.equal(parsed.Sheets['广告导入'].I2.v,'按当前模板');
+  assert.deepEqual(readSheet(XLSX,parsed,'广告导入',auTpl),[]);
+  const paramText=XLSX.utils.sheet_to_json(parsed.Sheets['默认参数'],{header:1}).flat().join(' ');
+  assert.match(paramText,/澳洲 1\/7 放量模板/);
+  assert.match(paramText,/0\.57（日预算÷7）/);
+  assert.match(paramText,/缺建议价梯度 ×90%/);
+  XLSX.utils.sheet_add_aoa(parsed.Sheets['广告导入'],[['测试-AU','SKU-AU-2','B000000009','kw1',targets]],{origin:'A2'});
+  const [dynRec]=readSheet(XLSX,parsed,'广告导入',auTpl);
+  assert.deepEqual(dynRec.issues,[]);
 });
