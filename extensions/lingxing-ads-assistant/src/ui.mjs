@@ -140,7 +140,7 @@ export function mountAssistant(XLSX,win=window,templateBase64='',runtime={}) {
   function openCreation(){
     if(state.running||state.creating||state.localLoading||!session.identity)return;
     const generation=state.generation;disposeExecution?.();
-    disposeExecution=openExecutionDialog({shadow,records:state.records,session,reader:client,transport:storageTransport,activeTemplate:activeTemplate(),onBusy:value=>{if(state.generation===generation){state.creating=value;updateControls();}}});
+    disposeExecution=openExecutionDialog({shadow,records:state.records,session,reader:client,transport:storageTransport,activeTemplate:activeTemplate(),XLSX,onBusy:value=>{if(state.generation===generation){state.creating=value;updateControls();}}});
   }
   const money=(value,currency)=>`${currency} ${Number(value).toFixed(2)}`;
   function updatePersistence(){
