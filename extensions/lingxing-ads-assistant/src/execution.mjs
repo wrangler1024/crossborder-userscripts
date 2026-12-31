@@ -3,6 +3,8 @@ import {CREATE_LIMITS,STANDARD_TEMPLATE,TEMPLATE_STRATEGY_LABELS,normalizeTempla
 import {finalPreviewPlans} from './preview.mjs';
 
 export const EXECUTION_VERSION=1;
+export const EXECUTION_STATE_LABELS=Object.freeze({checking:'提交前复核',submitting:'提交中',not_sent:'尚未提交',submitted:'后台创建中',unknown:'结果待核实',failed:'创建失败',review:'待人工核对',complete:'已完成',preflight_failed:'预检未通过',ready:'可创建',paused_only:'仅可暂停创建',unchecked:'待检查'});
+export const EXECUTION_CHANNEL_LABELS=Object.freeze({AUTO:'自动广告',BROAD:'广泛关键词',EXPANDED_ASIN:'扩展ASIN'});
 export const AUTO_EXPRESSIONS=Object.freeze({CLOSE_MATCH:'queryHighRelMatches',LOOSE_MATCH:'queryBroadRelMatches',SUBSTITUTES:'asinSubstituteRelated',COMPLEMENTS:'asinAccessoryRelated'});
 const executionClone=value=>JSON.parse(JSON.stringify(value));
 const sameAmount=(a,b)=>Number.isFinite(Number(a))&&Math.abs(Number(a)-Number(b))<.000001;
@@ -51,6 +53,110 @@ export function completedProductGroups(entries=[]){
     byProduct.get(pid).campaigns.push({name:item.campaign.name,type:item.campaign.type,campaignId:entry.campaignId||null,state:entry.payload?.groups?.[0]?.campaigns?.[0]?.state||entry.creationState||'paused'});
   }
   return [...byProduct.values()];
+}
+export function extractCampaignBatchTime(name){
+  const match=String(name||'').match(/(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2})$/);
+  return match?match[1]:'';
+}
+const EXECUTION_ISSUE_RANK=Object.freeze({failed:0,review:1,unknown:2,preflight_failed:3});
+export function summarizeExecutionScope({candidates=[],checks=[],entries=[],scope='current',minEnableStock=MIN_ACTIVE_STOCK}={}){
+  const currentKeys=new Set((candidates||[]).map(executionKey));
+  const entryMap=new Map((entries||[]).filter(e=>e?.key).map(e=>[e.key,e]));
+  const checkMap=new Map((checks||[]).filter(c=>c?.key).map(c=>[c.key,c]));
+  const effectiveScope=scope==='current'&&currentKeys.size>0?'current':'all';
+  const items=effectiveScope==='current'
+    ?[...(candidates||[])]
+    :[...(candidates||[]),...(entries||[]).filter(e=>e?.item&&!currentKeys.has(e.key)).map(e=>e.item)];
+  const rows=items.map(item=>{
+    const key=executionKey(item);
+    const entry=entryMap.get(key)||null;
+    const check=checkMap.get(key)||null;
+    const itemMin=item?.template?.risk?.minEnableStock??minEnableStock??MIN_ACTIVE_STOCK;
+    const pausedOnly=!validSellableStock(check?.stock)||check.stock<itemMin||(item.stock!==undefined&&item.stock<itemMin);
+    let statusKey,category;
+    if(entry){
+      if(entry.status==='complete'){statusKey='complete';category='complete';}
+      else if(['failed','review','unknown'].includes(entry.status)){statusKey=entry.status;category='issue';}
+      else if(['submitted','submitting','checking'].includes(entry.status)){statusKey=entry.status;category='pending';}
+      else if(entry.status==='not_sent'&&check&&!check.ok){statusKey='preflight_failed';category='issue';}
+      else{statusKey=entry.status;category='ready';}
+    }else if(check){
+      if(!check.ok){statusKey='preflight_failed';category='issue';}
+      else{statusKey=pausedOnly?'paused_only':'ready';category='ready';}
+    }else{
+      statusKey='unchecked';category='ready';
+    }
+    const statusLabel=EXECUTION_STATE_LABELS[statusKey]||statusKey;
+    const channelType=item?.campaign?.type||'';
+    const channelLabel=EXECUTION_CHANNEL_LABELS[channelType]||channelType;
+    const targetCount=Array.isArray(item?.campaign?.groups?.[0]?.targets)?item.campaign.groups[0].targets.length:0;
+    const creationState=entry?.payload?.groups?.[0]?.campaigns?.[0]?.state||entry?.creationState||'';
+    const startDate=entry?.payload?.start_date||entry?.startDate||'';
+    const message=statusKey==='preflight_failed'?(check?.message||entry?.message||''):(entry?.message||check?.message||'');
+    return {
+      key,item,entry,check,
+      inCurrentBatch:currentKeys.has(key),
+      profileId:String(item.profileId||''),
+      shop:item.shop||'',
+      country:item.country||'',
+      currency:item.currency||'',
+      msku:item.msku||'',
+      asin:item.asin||'',
+      channelType,channelLabel,
+      campaignName:item.campaign?.name||'',
+      budget:item.campaign?.budget,
+      targetCount,
+      creationState,startDate,
+      statusKey,statusLabel,category,
+      message,
+      campaignId:entry?.campaignId||'',
+      adGroupId:entry?.adGroupId||'',
+      batchTime:extractCampaignBatchTime(item.campaign?.name),
+      startedAt:entry?.startedAt||'',
+      updatedAt:entry?.updatedAt||''
+    };
+  });
+  const issueRows=rows.filter(r=>r.category==='issue').sort((a,b)=>(EXECUTION_ISSUE_RANK[a.statusKey]??9)-(EXECUTION_ISSUE_RANK[b.statusKey]??9));
+  const completedRows=rows.filter(r=>r.category==='complete');
+  const pendingRows=rows.filter(r=>r.category==='pending');
+  const readyRows=rows.filter(r=>r.category==='ready');
+  const byProduct=new Map();
+  for(const row of rows){
+    const pid=`${row.profileId}:${row.msku}`;
+    if(!byProduct.has(pid))byProduct.set(pid,{profileId:row.profileId,shop:row.shop,country:row.country,msku:row.msku,asin:row.asin,totalCount:0,completeCount:0,issueCount:0,pendingCount:0,readyCount:0,channels:{AUTO:'',BROAD:'',EXPANDED_ASIN:''},issues:[],completedCampaigns:[]});
+    const g=byProduct.get(pid);
+    g.totalCount++;
+    if(row.category==='complete'){g.completeCount++;g.completedCampaigns.push({name:row.campaignName,type:row.channelType,campaignId:row.campaignId||null,state:row.creationState||'paused'});}
+    else if(row.category==='issue'){g.issueCount++;g.issues.push({key:row.key,type:row.channelType,label:row.channelLabel,statusKey:row.statusKey,statusLabel:row.statusLabel,message:row.message,campaignName:row.campaignName});}
+    else if(row.category==='pending'){g.pendingCount++;}
+    else{g.readyCount++;}
+    if(Object.hasOwn(g.channels,row.channelType))g.channels[row.channelType]=g.channels[row.channelType]?`${g.channels[row.channelType]} / ${row.statusLabel}`:row.statusLabel;
+  }
+  const mskuSummaries=[...byProduct.values()].map(g=>({
+    ...g,
+    issueDetail:g.issues.map(i=>`${i.label}（${i.statusLabel}${i.message?`：${i.message}`:''}）`).join('；')
+  })).sort((a,b)=>(b.issueCount>0?1:0)-(a.issueCount>0?1:0)||b.issueCount-a.issueCount||b.pendingCount-a.pendingCount);
+  const issueProducts=mskuSummaries.filter(g=>g.issueCount>0);
+  const completedProducts=mskuSummaries.filter(g=>g.completeCount>0).map(g=>({profileId:g.profileId,shop:g.shop,msku:g.msku,campaigns:g.completedCampaigns}));
+  return {
+    scope:effectiveScope,
+    rows,issueRows,completedRows,pendingRows,readyRows,
+    mskuSummaries,issueProducts,completedProducts,
+    counts:{
+      total:rows.length,
+      complete:completedRows.length,
+      issue:issueRows.length,
+      failed:issueRows.filter(r=>r.statusKey==='failed').length,
+      review:issueRows.filter(r=>r.statusKey==='review').length,
+      unknown:issueRows.filter(r=>r.statusKey==='unknown').length,
+      preflightFailed:issueRows.filter(r=>r.statusKey==='preflight_failed').length,
+      pending:pendingRows.length,
+      ready:readyRows.length,
+      mskuTotal:mskuSummaries.length,
+      mskuWithIssue:issueProducts.length,
+      mskuAllComplete:mskuSummaries.filter(g=>g.totalCount>0&&g.completeCount===g.totalCount).length
+    }
+  };
 }
 export function creationCandidates(records){
   return finalPreviewPlans(records).flatMap(p=>p.campaigns.map(c=>({model:MODEL_VERSION,profileId:p.profileId,shop:p.shop,country:p.country,currency:p.currency,msku:p.product.msku,asin:p.product.asin,parent:p.product.parent||'',stock:p.product.stock,...(p.template?{template:executionClone(p.template)}:{}),campaign:executionClone(c)})));
@@ -156,13 +262,74 @@ export async function preflightCreation(items,services,{state='paused',signal,on
   for(const result of results){const p=products.get(JSON.stringify([result.item.profileId,result.item.msku,result.item.asin]));if(!p?.parent)continue;const siblings=[...products.entries()].filter(([key,value])=>JSON.parse(key)[0]===result.item.profileId&&value.parent===p.parent);if(siblings.length>1){result.ok=false;result.message='本批同父产品存在多个主推子体';}}
   return results;
 }
+const LOG_METHOD_LABELS=Object.freeze({createCampaigns:'创建活动',createAdGroups:'创建广告组',createProductAds:'创建商品广告',createKeywords:'创建关键词',createTargets:'创建商品投放',updateTargets:'配置自动投放',createNegativeKeywords:'创建否定关键词',createNegativeTargets:'创建否定投放'});
+function extractLogErrorText(value){
+  if(!value)return '';
+  if(typeof value==='string')return clean(value);
+  if(typeof value==='object'){
+    for(const key of ['message','msg','error_msg','error_message','err_msg','fail_reason','description','reason','code']){
+      const text=clean(value[key]);
+      if(text)return text;
+    }
+  }
+  return '';
+}
+function extractLogTargetLabel(target){
+  if(!target||typeof target!=='object')return '';
+  if(clean(target.keyword_text))return clean(target.keyword_text);
+  if(clean(target.sku))return clean(target.sku);
+  if(Array.isArray(target.expression)){
+    const expr=target.expression.map(e=>clean(e?.value)||clean(e?.type)).filter(Boolean).join(':');
+    if(expr)return expr;
+  }
+  return clean(target.asin)||'';
+}
+export function summarizeCreationLogFailure(relevant=[],campaign=null){
+  const parts=[];
+  for(const row of relevant||[]){
+    const stepLabel=LOG_METHOD_LABELS[row?.create_methon]||clean(row?.create_methon)||'创建步骤';
+    const allSubs=[...(row?.keywords||[]),...(row?.targets||[]),...(row?.children||[]),...(row?.product_ads||[])];
+    const failedSubs=allSubs.filter(t=>t?.error||Number(t?.status)===4);
+    if(failedSubs.length){
+      const details=[];
+      for(const sub of failedSubs.slice(0,3)){
+        const label=extractLogTargetLabel(sub);
+        const err=extractLogErrorText(sub?.error)||extractLogErrorText(sub);
+        if(label&&err)details.push(`「${label}」${err}`);
+        else if(label)details.push(`「${label}」失败`);
+        else if(err)details.push(err);
+      }
+      const suffix=failedSubs.length>3?` 等${failedSubs.length}项`:'';
+      const head=`${stepLabel}失败（${failedSubs.length}/${allSubs.length}）`;
+      parts.push(details.length?`${head}：${details.join('；')}${suffix}`:head);
+      continue;
+    }
+    if(Number(row?.status)===4){
+      const rowErr=extractLogErrorText(row?.error)||extractLogErrorText(row);
+      parts.push(rowErr?`${stepLabel}失败：${rowErr}`:`${stepLabel}失败`);
+    }
+  }
+  const hasCampaignId=validEntityId(campaign?.campaign_id);
+  const tail=hasCampaignId?'；活动已生成，请勿重复新建，请打开领星日志核对':'；请打开领星日志核对';
+  if(!parts.length)return hasCampaignId?'领星创建日志包含失败步骤；活动已生成，请勿重复新建，请打开领星日志核对':'领星创建日志包含失败步骤，请打开领星日志核对';
+  const joined=parts.join('；');
+  const body=joined.length>220?`${joined.slice(0,220)}…`:joined;
+  return `${body}${tail}`;
+}
 function executionTargetKey(t){return t.keyword_text?`${String(t.match_type||'').toUpperCase()}:${t.keyword_text.toLowerCase()}`:(t.expression||[]).map(e=>`${e.type}:${e.value||''}`).join('|');}
 export function inspectCreatedGroup(item,payload,group,logs){
   const c=group?.campaigns?.find(x=>x.custom_name===item.campaign.name);
   if(!c||String(group.profile_id)!==item.profileId)return {status:'unknown',message:'尚未找到对应创建结构'};
-  const relevant=(logs||[]).filter(r=>r.campaign?.custom_name===item.campaign.name||(c.uuid&&String(r.campaign_uuid)===String(c.uuid)));
-  if(relevant.some(r=>Number(r.status)===4||[...(r.children||[]),...(r.targets||[]),...(r.keywords||[]),...(r.product_ads||[])].some(t=>t.error||Number(t.status)===4)))return {status:'failed',message:'领星创建日志包含失败步骤，请打开领星日志核对'};
   const expected=payload.groups[0].campaigns[0],g=c.ad_groups?.find(x=>x.custom_name===expected.ad_groups[0].custom_name),eg=expected.ad_groups[0];
+  const relevant=(logs||[]).filter(r=>r.campaign?.custom_name===item.campaign.name||(c.uuid&&String(r.campaign_uuid)===String(c.uuid)));
+  if(relevant.some(r=>Number(r.status)===4||[...(r.children||[]),...(r.targets||[]),...(r.keywords||[]),...(r.product_ads||[])].some(t=>t.error||Number(t.status)===4))){
+    return {
+      status:'failed',
+      message:summarizeCreationLogFailure(relevant,c),
+      ...(validEntityId(c.campaign_id)?{campaignId:c.campaign_id}:{}),
+      ...(validEntityId(g?.ad_group_id)?{adGroupId:g.ad_group_id}:{})
+    };
+  }
   const hasBase=validEntityId(c.campaign_id)&&validEntityId(g?.ad_group_id);
   const groupLogs=relevant.filter(r=>r.ad_group?.ad_group_id===g?.ad_group_id);
   const productLog=groupLogs.find(r=>r.create_methon==='createProductAds'&&Number(r.status)===1&&r.product_ads?.some(a=>a.sku===item.msku&&a.asin===item.asin&&validEntityId(a.ad_id)));

@@ -85,3 +85,68 @@ export function previewCsv(plans){
 export function previewDocument(records){
   return {previewOnly:true,selectionSource:'current-preview',model:MODEL_VERSION,plans:finalPreviewPlans(records),excluded:records.filter(r=>r.status==='skipped').map(r=>({row:r.row,msku:r.msku,reason:'当前预览未选择任何投放渠道'})),issues:records.filter(r=>!['ready','skipped'].includes(r.status)).map(r=>({row:r.row,sheet:r.sheet,msku:r.msku,status:r.status,issues:[...(r.issues||[]),r.error].filter(Boolean),channels:r.plan?.channels?.filter(c=>c.status==='blocked')||Object.entries(r.channelIssues||{}).filter(([,issues])=>issues.length).map(([key,issues])=>({key,status:'blocked',reason:issues.join('；')}))}))};
 }
+function formatWorkbookTimestamp(value){
+  if(!value)return '';
+  const d=value instanceof Date?value:new Date(value);
+  if(!Number.isFinite(d.getTime()))return String(value);
+  const pad=n=>String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+export function executionReportFilename({scope='current',failedOnly=false,now=new Date()}={}){
+  const d=now instanceof Date?now:new Date(now);
+  const pad=n=>String(n).padStart(2,'0');
+  const stamp=Number.isFinite(d.getTime())?`${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`:'export';
+  if(failedOnly)return `广告创建失败MSKU-${stamp}.xlsx`;
+  return `广告创建结果-${scope==='current'?'当前批次':'全部记录'}-${stamp}.xlsx`;
+}
+export function executionReportWorkbook(XLSX,report,{failedOnly=false}={}){
+  const book=XLSX.utils.book_new();
+  const issueRows=Array.isArray(report?.issueRows)?report.issueRows:[];
+  const mskuSummaries=Array.isArray(report?.mskuSummaries)?report.mskuSummaries:[];
+  const issueProducts=Array.isArray(report?.issueProducts)?report.issueProducts:[];
+  const allRows=Array.isArray(report?.rows)?report.rows:[];
+  const issueHeaders=['店铺','站点','MSKU','ASIN','活动类型','活动名称','当前状态','失败/异常原因','目标数','已生成活动ID','批次时间','最后更新时间'];
+  const issueSheet=XLSX.utils.aoa_to_sheet([
+    issueHeaders,
+    ...issueRows.map(r=>[
+      String(r.shop||''),String(r.country||''),String(r.msku||''),String(r.asin||''),
+      String(r.channelLabel||''),String(r.campaignName||''),String(r.statusLabel||''),
+      String(r.message||''),Number.isFinite(r.targetCount)?r.targetCount:0,
+      String(r.campaignId||''),String(r.batchTime||''),formatWorkbookTimestamp(r.updatedAt||r.startedAt)
+    ])
+  ]);
+  issueSheet['!cols']=[{wch:22},{wch:8},{wch:24},{wch:14},{wch:12},{wch:44},{wch:12},{wch:38},{wch:8},{wch:20},{wch:20},{wch:20}];
+  XLSX.utils.book_append_sheet(book,issueSheet,'失败与待核对MSKU');
+
+  const summaryHeaders=['店铺','站点','MSKU','ASIN','是否含失败/异常','总活动数','已完成','失败/异常','进行中','待提交','自动广告','广泛关键词','扩展ASIN','失败渠道与原因'];
+  const summaryList=failedOnly?issueProducts:mskuSummaries;
+  const summarySheet=XLSX.utils.aoa_to_sheet([
+    summaryHeaders,
+    ...summaryList.map(g=>[
+      String(g.shop||''),String(g.country||''),String(g.msku||''),String(g.asin||''),
+      g.issueCount>0?'是':'否',g.totalCount,g.completeCount,g.issueCount,g.pendingCount,g.readyCount,
+      String(g.channels?.AUTO||'—'),String(g.channels?.BROAD||'—'),String(g.channels?.EXPANDED_ASIN||'—'),
+      String(g.issueDetail||'')
+    ])
+  ]);
+  summarySheet['!cols']=[{wch:22},{wch:8},{wch:24},{wch:14},{wch:14},{wch:10},{wch:8},{wch:10},{wch:8},{wch:8},{wch:12},{wch:12},{wch:12},{wch:46}];
+  XLSX.utils.book_append_sheet(book,summarySheet,failedOnly?'失败MSKU汇总':'按MSKU汇总');
+
+  if(!failedOnly){
+    const detailHeaders=['店铺','站点','MSKU','ASIN','活动类型','活动名称','目标数','币种','日预算','启停状态','开始日期','当前状态','已生成活动ID','广告组ID','结果说明','批次时间','提交时间','最后更新时间'];
+    const detailSheet=XLSX.utils.aoa_to_sheet([
+      detailHeaders,
+      ...allRows.map(r=>[
+        String(r.shop||''),String(r.country||''),String(r.msku||''),String(r.asin||''),
+        String(r.channelLabel||''),String(r.campaignName||''),Number.isFinite(r.targetCount)?r.targetCount:0,
+        String(r.currency||''),Number.isFinite(Number(r.budget))?Number(r.budget):'',
+        r.creationState==='enabled'?'启用':r.creationState==='paused'?'暂停':'',
+        String(r.startDate||''),String(r.statusLabel||''),String(r.campaignId||''),String(r.adGroupId||''),
+        String(r.message||''),String(r.batchTime||''),formatWorkbookTimestamp(r.startedAt),formatWorkbookTimestamp(r.updatedAt)
+      ])
+    ]);
+    detailSheet['!cols']=[{wch:22},{wch:8},{wch:24},{wch:14},{wch:12},{wch:44},{wch:8},{wch:8},{wch:10},{wch:10},{wch:12},{wch:12},{wch:20},{wch:20},{wch:38},{wch:20},{wch:20},{wch:20}];
+    XLSX.utils.book_append_sheet(book,detailSheet,'全部活动明细');
+  }
+  return book;
+}
