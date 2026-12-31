@@ -1726,13 +1726,74 @@ async function preflightCreation(items,services,{state='paused',signal,onProgres
   for(const result of results){const p=products.get(JSON.stringify([result.item.profileId,result.item.msku,result.item.asin]));if(!p?.parent)continue;const siblings=[...products.entries()].filter(([key,value])=>JSON.parse(key)[0]===result.item.profileId&&value.parent===p.parent);if(siblings.length>1){result.ok=false;result.message='本批同父产品存在多个主推子体';}}
   return results;
 }
+const LOG_METHOD_LABELS=Object.freeze({createCampaigns:'创建活动',createAdGroups:'创建广告组',createProductAds:'创建商品广告',createKeywords:'创建关键词',createTargets:'创建商品投放',updateTargets:'配置自动投放',createNegativeKeywords:'创建否定关键词',createNegativeTargets:'创建否定投放'});
+function extractLogErrorText(value){
+  if(!value)return '';
+  if(typeof value==='string')return clean(value);
+  if(typeof value==='object'){
+    for(const key of ['message','msg','error_msg','error_message','err_msg','fail_reason','description','reason','code']){
+      const text=clean(value[key]);
+      if(text)return text;
+    }
+  }
+  return '';
+}
+function extractLogTargetLabel(target){
+  if(!target||typeof target!=='object')return '';
+  if(clean(target.keyword_text))return clean(target.keyword_text);
+  if(clean(target.sku))return clean(target.sku);
+  if(Array.isArray(target.expression)){
+    const expr=target.expression.map(e=>clean(e?.value)||clean(e?.type)).filter(Boolean).join(':');
+    if(expr)return expr;
+  }
+  return clean(target.asin)||'';
+}
+function summarizeCreationLogFailure(relevant=[],campaign=null){
+  const parts=[];
+  for(const row of relevant||[]){
+    const stepLabel=LOG_METHOD_LABELS[row?.create_methon]||clean(row?.create_methon)||'创建步骤';
+    const allSubs=[...(row?.keywords||[]),...(row?.targets||[]),...(row?.children||[]),...(row?.product_ads||[])];
+    const failedSubs=allSubs.filter(t=>t?.error||Number(t?.status)===4);
+    if(failedSubs.length){
+      const details=[];
+      for(const sub of failedSubs.slice(0,3)){
+        const label=extractLogTargetLabel(sub);
+        const err=extractLogErrorText(sub?.error)||extractLogErrorText(sub);
+        if(label&&err)details.push(`「${label}」${err}`);
+        else if(label)details.push(`「${label}」失败`);
+        else if(err)details.push(err);
+      }
+      const suffix=failedSubs.length>3?` 等${failedSubs.length}项`:'';
+      const head=`${stepLabel}失败（${failedSubs.length}/${allSubs.length}）`;
+      parts.push(details.length?`${head}：${details.join('；')}${suffix}`:head);
+      continue;
+    }
+    if(Number(row?.status)===4){
+      const rowErr=extractLogErrorText(row?.error)||extractLogErrorText(row);
+      parts.push(rowErr?`${stepLabel}失败：${rowErr}`:`${stepLabel}失败`);
+    }
+  }
+  const hasCampaignId=validEntityId(campaign?.campaign_id);
+  const tail=hasCampaignId?'；活动已生成，请勿重复新建，请打开领星日志核对':'；请打开领星日志核对';
+  if(!parts.length)return hasCampaignId?'领星创建日志包含失败步骤；活动已生成，请勿重复新建，请打开领星日志核对':'领星创建日志包含失败步骤，请打开领星日志核对';
+  const joined=parts.join('；');
+  const body=joined.length>220?`${joined.slice(0,220)}…`:joined;
+  return `${body}${tail}`;
+}
 function executionTargetKey(t){return t.keyword_text?`${String(t.match_type||'').toUpperCase()}:${t.keyword_text.toLowerCase()}`:(t.expression||[]).map(e=>`${e.type}:${e.value||''}`).join('|');}
 function inspectCreatedGroup(item,payload,group,logs){
   const c=group?.campaigns?.find(x=>x.custom_name===item.campaign.name);
   if(!c||String(group.profile_id)!==item.profileId)return {status:'unknown',message:'尚未找到对应创建结构'};
-  const relevant=(logs||[]).filter(r=>r.campaign?.custom_name===item.campaign.name||(c.uuid&&String(r.campaign_uuid)===String(c.uuid)));
-  if(relevant.some(r=>Number(r.status)===4||[...(r.children||[]),...(r.targets||[]),...(r.keywords||[]),...(r.product_ads||[])].some(t=>t.error||Number(t.status)===4)))return {status:'failed',message:'领星创建日志包含失败步骤，请打开领星日志核对'};
   const expected=payload.groups[0].campaigns[0],g=c.ad_groups?.find(x=>x.custom_name===expected.ad_groups[0].custom_name),eg=expected.ad_groups[0];
+  const relevant=(logs||[]).filter(r=>r.campaign?.custom_name===item.campaign.name||(c.uuid&&String(r.campaign_uuid)===String(c.uuid)));
+  if(relevant.some(r=>Number(r.status)===4||[...(r.children||[]),...(r.targets||[]),...(r.keywords||[]),...(r.product_ads||[])].some(t=>t.error||Number(t.status)===4))){
+    return {
+      status:'failed',
+      message:summarizeCreationLogFailure(relevant,c),
+      ...(validEntityId(c.campaign_id)?{campaignId:c.campaign_id}:{}),
+      ...(validEntityId(g?.ad_group_id)?{adGroupId:g.ad_group_id}:{})
+    };
+  }
   const hasBase=validEntityId(c.campaign_id)&&validEntityId(g?.ad_group_id);
   const groupLogs=relevant.filter(r=>r.ad_group?.ad_group_id===g?.ad_group_id);
   const productLog=groupLogs.find(r=>r.create_methon==='createProductAds'&&Number(r.status)===1&&r.product_ads?.some(a=>a.sku===item.msku&&a.asin===item.asin&&validEntityId(a.ad_id)));
@@ -1862,6 +1923,18 @@ function openExecutionDialog({shadow,records,session,reader,transport,activeTemp
   let journal,entries=[],checks=[],selected=new Set(),selectionInitialized=false,busy=false,submitting=false,stopRequested=false,closed=false,pollTimer=null,pollCount=0,nonStdAck=!isNonStd;
   let scopeMode=candidates.length?'current':'all',statusFilter='all',showAllCompleted=false;
   const readController=new AbortController(),owner=crypto.randomUUID();
+  const isAuthExpired=text=>/登录.{0,8}(过期|失效)|token.{0,12}(expired|invalid)|unauthoriz/i.test(String(text||''));
+  const formatExecError=error=>{
+    const text=error?.message||String(error||'操作失败');
+    return isAuthExpired(text)?'领星登录态已失效：请刷新当前领星页面重新登录后，再打开助手点「检查创建结果」（本机创建记录已保存，不会丢失）。':text;
+  };
+  const activeScopeEntries=()=>scopeMode==='current'&&currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):entries;
+  const checkableEntry=(entry,automatic=false)=>{
+    if(['not_sent','checking','complete'].includes(entry.status))return false;
+    if(entry.status==='failed'&&entry.accepted!==true)return false;
+    if(automatic&&['failed','review'].includes(entry.status))return false;
+    return true;
+  };
   const date=new Date(),pad=n=>String(n).padStart(2,'0');
   const startDate=create('input',{type:'date',id:'creation-date',value:`${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}`,onchange:()=>render()});
   const mode=create('select',{id:'creation-state',onchange:()=>render()},create('option',{value:'paused'},'暂停'),create('option',{value:'enabled'},'启用'));
@@ -2018,7 +2091,7 @@ function openExecutionDialog({shadow,records,session,reader,transport,activeTemp
     );
     const minStock=tpl.risk?.minEnableStock??MIN_ACTIVE_STOCK;
     modeHint.textContent=lowStock?`已选${lowStock}个低库存活动，本批仅可创建暂停活动。到货并确认可售库存至少${minStock}件后，由运营在领星手动启用。`:mode.value==='paused'?'活动创建为暂停状态，后续可在领星手动启用。自动广告未勾选的定位类型也会明确暂停。':`活动创建后可开始投放，整批完成前也可能产生广告消耗。提交前逐个复核可售库存至少${minStock}件。`;
-    mode.disabled=startDate.disabled=busy;if(ackCheckbox)ackCheckbox.disabled=busy;closeButton.disabled=submitting;checkButton.disabled=busy;resultButton.disabled=busy||!entries.some(e=>!['not_sent','checking','complete'].includes(e.status)&&!(e.status==='failed'&&e.accepted!==true));
+    mode.disabled=startDate.disabled=busy;if(ackCheckbox)ackCheckbox.disabled=busy;closeButton.disabled=submitting;checkButton.disabled=busy;resultButton.disabled=busy||!activeScopeEntries().some(e=>checkableEntry(e,false));
     exportExcelButton.disabled=!report.rows.length;
     exportJsonButton.disabled=!entries.length;
     submitButton.disabled=busy||!list.length||!startDate.value||(isNonStd&&!nonStdAck);submitButton.textContent=`确认创建${mode.value==='enabled'?'并启用':''} ${list.length} 个${mode.value==='paused'?'暂停':''}活动`;
@@ -2046,26 +2119,37 @@ function openExecutionDialog({shadow,records,session,reader,transport,activeTemp
       selected=new Set(checks.filter(c=>c.ok&&(!selectionInitialized||previous.has(c.key))).map(c=>c.key));selectionInitialized=true;
       const blocked=checks.filter(c=>!c.ok).length;
       message.textContent=`检查完成：${checks.length-blocked}个活动可创建${blocked?`，${blocked}个未通过`:''}。请核对清单、状态和日期后确认。`;
-    }catch(error){message.textContent=error.message;checks=[];selected.clear();}
+    }catch(error){message.textContent=formatExecError(error);checks=[];selected.clear();}
     finally{lock(false);}
   }
   async function checkResults(automatic=false){
     if(busy||!journal||closed)return;lock(true);clearTimeout(pollTimer);
     try{
       entries=await journal.read();
-      const errors=[];
-      for(const entry of [...entries]){
-        if(['not_sent','checking','complete'].includes(entry.status))continue;
-        if(entry.status==='failed'&&entry.accepted!==true)continue;
-        if(automatic&&['failed','review'].includes(entry.status))continue;
+      const targetEntries=automatic&&currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):activeScopeEntries();
+      const errors=[];let authExpired=false;
+      for(const entry of [...targetEntries]){
+        if(!checkableEntry(entry,automatic))continue;
         if(entry.status==='submitting'&&Date.now()-Date.parse(entry.updatedAt)<75000)continue;
         services.assertSession();message.textContent=`检查创建结果：${entry.item.msku} · ${entry.item.campaign.name}`;
         try{record(await journal.update(entry,await services.check(entry,readController.signal)));}
-        catch(error){if(readController.signal.aborted)throw error;errors.push(`${entry.item.msku}：${error.message}`);if(error.kind==='rate_limit')break;}
+        catch(error){
+          if(readController.signal.aborted)throw error;
+          if(isAuthExpired(error.message)){authExpired=true;errors.push(formatExecError(error));break;}
+          errors.push(`${entry.item.msku}：${error.message}`);
+          if(error.kind==='rate_limit')break;
+        }
       }
-      message.textContent=`已完成 ${entries.filter(e=>e.status==='complete').length} 个；后台处理中 ${entries.filter(e=>['submitted','submitting'].includes(e.status)).length} 个；需核对 ${entries.filter(e=>['failed','review','unknown'].includes(e.status)).length} 个。${errors.length?` ${errors.length}项查询未完成：${errors[0]}`:''}`;
-    }catch(error){message.textContent=error.message;}
-    finally{lock(false);if(!closed&&automatic&&++pollCount<12&&entries.some(e=>e.status==='submitted'))pollTimer=setTimeout(()=>void checkResults(true),10000);}
+      const scopeAfter=automatic&&currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):activeScopeEntries();
+      message.textContent=authExpired
+        ?errors[0]
+        :`已完成 ${scopeAfter.filter(e=>e.status==='complete').length} 个；后台处理中 ${scopeAfter.filter(e=>['submitted','submitting'].includes(e.status)).length} 个；需核对 ${scopeAfter.filter(e=>['failed','review','unknown'].includes(e.status)).length} 个。${errors.length?` ${errors.length}项查询未完成：${errors[0]}`:''}`;
+    }catch(error){message.textContent=formatExecError(error);}
+    finally{
+      lock(false);
+      const pollPool=currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):entries;
+      if(!closed&&automatic&&++pollCount<12&&pollPool.some(e=>e.status==='submitted'))pollTimer=setTimeout(()=>void checkResults(true),10000);
+    }
   }
   async function submit(){
     if(busy||!journal||closed)return;
@@ -2076,10 +2160,14 @@ function openExecutionDialog({shadow,records,session,reader,transport,activeTemp
       const prepared=[];for(const item of list){const payload=buildCreationPayload(item,{state:mode.value,startDate:startDate.value});prepared.push({item,payload,payloadHash:await executionFingerprint(payload)});}
       await runCreationBatch({entries:prepared,services,journal,confirmed:true,assertSession:services.assertSession,shouldStop:()=>stopRequested||closed,owner,onEntry:entry=>{record(entry);if(!closed)message.textContent=`${entry.item.msku}：${entry.message}`;}});
       message.textContent=stopRequested?'后续提交已停止；已受理的领星任务继续在后台处理。':'本次提交结束，正在核对领星创建结果。';
-    }catch(error){message.textContent=error.message;}
-    finally{submitting=false;lock(false);if(!closed&&entries.some(e=>e.status==='submitted')){pollCount=0;void checkResults(true);}}
+    }catch(error){message.textContent=formatExecError(error);}
+    finally{
+      submitting=false;lock(false);
+      const pollPool=currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):entries;
+      if(!closed&&pollPool.some(e=>e.status==='submitted')){pollCount=0;void checkResults(true);}
+    }
   }
-  void (async()=>{lock(true);try{services.assertSession();journal=createExecutionJournal(transport,await previewScope(session.identity));entries=await journal.read();}catch(error){message.textContent=error.message;}finally{lock(false);if(journal&&!closed)void check();}})();
+  void (async()=>{lock(true);try{services.assertSession();journal=createExecutionJournal(transport,await previewScope(session.identity));entries=await journal.read();}catch(error){message.textContent=formatExecError(error);}finally{lock(false);if(journal&&!closed)void check();}})();
   return ()=>{stopRequested=true;closed=true;readController.abort();clearTimeout(pollTimer);dialog.close();dialog.remove();};
 }
 

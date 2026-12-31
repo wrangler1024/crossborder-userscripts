@@ -14,6 +14,18 @@ export function openExecutionDialog({shadow,records,session,reader,transport,act
   let journal,entries=[],checks=[],selected=new Set(),selectionInitialized=false,busy=false,submitting=false,stopRequested=false,closed=false,pollTimer=null,pollCount=0,nonStdAck=!isNonStd;
   let scopeMode=candidates.length?'current':'all',statusFilter='all',showAllCompleted=false;
   const readController=new AbortController(),owner=crypto.randomUUID();
+  const isAuthExpired=text=>/登录.{0,8}(过期|失效)|token.{0,12}(expired|invalid)|unauthoriz/i.test(String(text||''));
+  const formatExecError=error=>{
+    const text=error?.message||String(error||'操作失败');
+    return isAuthExpired(text)?'领星登录态已失效：请刷新当前领星页面重新登录后，再打开助手点「检查创建结果」（本机创建记录已保存，不会丢失）。':text;
+  };
+  const activeScopeEntries=()=>scopeMode==='current'&&currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):entries;
+  const checkableEntry=(entry,automatic=false)=>{
+    if(['not_sent','checking','complete'].includes(entry.status))return false;
+    if(entry.status==='failed'&&entry.accepted!==true)return false;
+    if(automatic&&['failed','review'].includes(entry.status))return false;
+    return true;
+  };
   const date=new Date(),pad=n=>String(n).padStart(2,'0');
   const startDate=create('input',{type:'date',id:'creation-date',value:`${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}`,onchange:()=>render()});
   const mode=create('select',{id:'creation-state',onchange:()=>render()},create('option',{value:'paused'},'暂停'),create('option',{value:'enabled'},'启用'));
@@ -170,7 +182,7 @@ export function openExecutionDialog({shadow,records,session,reader,transport,act
     );
     const minStock=tpl.risk?.minEnableStock??MIN_ACTIVE_STOCK;
     modeHint.textContent=lowStock?`已选${lowStock}个低库存活动，本批仅可创建暂停活动。到货并确认可售库存至少${minStock}件后，由运营在领星手动启用。`:mode.value==='paused'?'活动创建为暂停状态，后续可在领星手动启用。自动广告未勾选的定位类型也会明确暂停。':`活动创建后可开始投放，整批完成前也可能产生广告消耗。提交前逐个复核可售库存至少${minStock}件。`;
-    mode.disabled=startDate.disabled=busy;if(ackCheckbox)ackCheckbox.disabled=busy;closeButton.disabled=submitting;checkButton.disabled=busy;resultButton.disabled=busy||!entries.some(e=>!['not_sent','checking','complete'].includes(e.status)&&!(e.status==='failed'&&e.accepted!==true));
+    mode.disabled=startDate.disabled=busy;if(ackCheckbox)ackCheckbox.disabled=busy;closeButton.disabled=submitting;checkButton.disabled=busy;resultButton.disabled=busy||!activeScopeEntries().some(e=>checkableEntry(e,false));
     exportExcelButton.disabled=!report.rows.length;
     exportJsonButton.disabled=!entries.length;
     submitButton.disabled=busy||!list.length||!startDate.value||(isNonStd&&!nonStdAck);submitButton.textContent=`确认创建${mode.value==='enabled'?'并启用':''} ${list.length} 个${mode.value==='paused'?'暂停':''}活动`;
@@ -198,26 +210,37 @@ export function openExecutionDialog({shadow,records,session,reader,transport,act
       selected=new Set(checks.filter(c=>c.ok&&(!selectionInitialized||previous.has(c.key))).map(c=>c.key));selectionInitialized=true;
       const blocked=checks.filter(c=>!c.ok).length;
       message.textContent=`检查完成：${checks.length-blocked}个活动可创建${blocked?`，${blocked}个未通过`:''}。请核对清单、状态和日期后确认。`;
-    }catch(error){message.textContent=error.message;checks=[];selected.clear();}
+    }catch(error){message.textContent=formatExecError(error);checks=[];selected.clear();}
     finally{lock(false);}
   }
   async function checkResults(automatic=false){
     if(busy||!journal||closed)return;lock(true);clearTimeout(pollTimer);
     try{
       entries=await journal.read();
-      const errors=[];
-      for(const entry of [...entries]){
-        if(['not_sent','checking','complete'].includes(entry.status))continue;
-        if(entry.status==='failed'&&entry.accepted!==true)continue;
-        if(automatic&&['failed','review'].includes(entry.status))continue;
+      const targetEntries=automatic&&currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):activeScopeEntries();
+      const errors=[];let authExpired=false;
+      for(const entry of [...targetEntries]){
+        if(!checkableEntry(entry,automatic))continue;
         if(entry.status==='submitting'&&Date.now()-Date.parse(entry.updatedAt)<75000)continue;
         services.assertSession();message.textContent=`检查创建结果：${entry.item.msku} · ${entry.item.campaign.name}`;
         try{record(await journal.update(entry,await services.check(entry,readController.signal)));}
-        catch(error){if(readController.signal.aborted)throw error;errors.push(`${entry.item.msku}：${error.message}`);if(error.kind==='rate_limit')break;}
+        catch(error){
+          if(readController.signal.aborted)throw error;
+          if(isAuthExpired(error.message)){authExpired=true;errors.push(formatExecError(error));break;}
+          errors.push(`${entry.item.msku}：${error.message}`);
+          if(error.kind==='rate_limit')break;
+        }
       }
-      message.textContent=`已完成 ${entries.filter(e=>e.status==='complete').length} 个；后台处理中 ${entries.filter(e=>['submitted','submitting'].includes(e.status)).length} 个；需核对 ${entries.filter(e=>['failed','review','unknown'].includes(e.status)).length} 个。${errors.length?` ${errors.length}项查询未完成：${errors[0]}`:''}`;
-    }catch(error){message.textContent=error.message;}
-    finally{lock(false);if(!closed&&automatic&&++pollCount<12&&entries.some(e=>e.status==='submitted'))pollTimer=setTimeout(()=>void checkResults(true),10000);}
+      const scopeAfter=automatic&&currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):activeScopeEntries();
+      message.textContent=authExpired
+        ?errors[0]
+        :`已完成 ${scopeAfter.filter(e=>e.status==='complete').length} 个；后台处理中 ${scopeAfter.filter(e=>['submitted','submitting'].includes(e.status)).length} 个；需核对 ${scopeAfter.filter(e=>['failed','review','unknown'].includes(e.status)).length} 个。${errors.length?` ${errors.length}项查询未完成：${errors[0]}`:''}`;
+    }catch(error){message.textContent=formatExecError(error);}
+    finally{
+      lock(false);
+      const pollPool=currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):entries;
+      if(!closed&&automatic&&++pollCount<12&&pollPool.some(e=>e.status==='submitted'))pollTimer=setTimeout(()=>void checkResults(true),10000);
+    }
   }
   async function submit(){
     if(busy||!journal||closed)return;
@@ -228,10 +251,14 @@ export function openExecutionDialog({shadow,records,session,reader,transport,act
       const prepared=[];for(const item of list){const payload=buildCreationPayload(item,{state:mode.value,startDate:startDate.value});prepared.push({item,payload,payloadHash:await executionFingerprint(payload)});}
       await runCreationBatch({entries:prepared,services,journal,confirmed:true,assertSession:services.assertSession,shouldStop:()=>stopRequested||closed,owner,onEntry:entry=>{record(entry);if(!closed)message.textContent=`${entry.item.msku}：${entry.message}`;}});
       message.textContent=stopRequested?'后续提交已停止；已受理的领星任务继续在后台处理。':'本次提交结束，正在核对领星创建结果。';
-    }catch(error){message.textContent=error.message;}
-    finally{submitting=false;lock(false);if(!closed&&entries.some(e=>e.status==='submitted')){pollCount=0;void checkResults(true);}}
+    }catch(error){message.textContent=formatExecError(error);}
+    finally{
+      submitting=false;lock(false);
+      const pollPool=currentKeys.size>0?entries.filter(e=>currentKeys.has(e.key)):entries;
+      if(!closed&&pollPool.some(e=>e.status==='submitted')){pollCount=0;void checkResults(true);}
+    }
   }
-  void (async()=>{lock(true);try{services.assertSession();journal=createExecutionJournal(transport,await previewScope(session.identity));entries=await journal.read();}catch(error){message.textContent=error.message;}finally{lock(false);if(journal&&!closed)void check();}})();
+  void (async()=>{lock(true);try{services.assertSession();journal=createExecutionJournal(transport,await previewScope(session.identity));entries=await journal.read();}catch(error){message.textContent=formatExecError(error);}finally{lock(false);if(journal&&!closed)void check();}})();
   return ()=>{stopRequested=true;closed=true;readController.abort();clearTimeout(pollTimer);dialog.close();dialog.remove();};
 }
 

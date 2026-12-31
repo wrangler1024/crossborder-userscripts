@@ -7,7 +7,7 @@ import {JSDOM} from 'jsdom';
 import {IDBFactory} from 'fake-indexeddb';
 import {parseRows,AUTO_TYPES} from '../src/model.mjs';
 import {initializePreview} from '../src/preview.mjs';
-import {creationCandidates,executionKey,extractCampaignBatchTime,summarizeExecutionScope} from '../src/execution.mjs';
+import {creationCandidates,executionKey,extractCampaignBatchTime,summarizeExecutionScope,buildCreationPayload,inspectCreatedGroup} from '../src/execution.mjs';
 import {executionReportWorkbook,executionReportFilename} from '../src/workbook.mjs';
 import {installMockERP} from './fixtures/userscript-erp.mjs';
 
@@ -235,5 +235,131 @@ test('油猴包端到端：批量创建部分失败后，弹窗单独汇总失�
     const rawJson=JSON.parse(await downloads[2].blob.text());
     assert.equal(rawJson.version,1);
     assert.equal(rawJson.entries.length,6);
+  }finally{dom.window.close();}
+});
+
+test('P1：领星日志部分关键词失败时提取具体失败词与原因，并保留已生成的 campaignId 和 adGroupId',()=>{
+  const current=makeCandidates('2026-12-30-20:46:00',[
+    [profile.alias,'ZDT-ZYC-261118-KPQ1','B0HTV3BTWS','good kw\nbad kw 1\nbad kw 2','']
+  ]);
+  const kwItem=current[1];
+  const p=buildCreationPayload(kwItem,{state:'enabled',startDate:'2026-12-30'});
+  const c=structuredClone(p.groups[0].campaigns[0]);
+  c.campaign_id='8800123456';c.uuid='cu-kw-1';c.profile_id=kwItem.profileId;
+  c.ad_groups[0].ad_group_id='9900654321';
+  const group={uuid:'g-kw-1',profile_id:kwItem.profileId,build_status:2,campaigns:[c],skus:p.groups[0].skus};
+  const logs=[
+    {campaign_uuid:'cu-kw-1',campaign:{custom_name:c.custom_name},ad_group:{ad_group_id:'9900654321'},status:1,create_methon:'createCampaigns'},
+    {campaign_uuid:'cu-kw-1',campaign:{custom_name:c.custom_name},ad_group:{ad_group_id:'9900654321'},status:4,create_methon:'createKeywords',keywords:[
+      {keyword_text:'good kw',match_type:'BROAD',status:1,keyword_id:'k-1'},
+      {keyword_text:'bad kw 1',match_type:'BROAD',status:4,error:'Keyword contains restricted term'},
+      {keyword_text:'bad kw 2',match_type:'BROAD',status:4,error:{message:'Invalid character'}}
+    ]}
+  ];
+  const res=inspectCreatedGroup(kwItem,p,group,logs);
+  assert.equal(res.status,'failed');
+  assert.equal(res.campaignId,'8800123456');
+  assert.equal(res.adGroupId,'9900654321');
+  assert.match(res.message,/创建关键词失败（2\/3）/);
+  assert.match(res.message,/「bad kw 1」Keyword contains restricted term/);
+  assert.match(res.message,/「bad kw 2」Invalid character/);
+  assert.match(res.message,/活动已生成，请勿重复新建/);
+
+  // 无 campaign_id 且仅行级失败原因时，也提取行级报错且不误标活动已生成
+  c.campaign_id='';
+  const res2=inspectCreatedGroup(kwItem,p,group,[
+    {campaign_uuid:'cu-kw-1',campaign:{custom_name:c.custom_name},status:4,create_methon:'createCampaigns',error_msg:'Budget below minimum'}
+  ]);
+  assert.equal(res2.status,'failed');
+  assert.equal(res2.campaignId,undefined);
+  assert.match(res2.message,/创建活动失败：Budget below minimum/);
+  assert.equal(res2.message.includes('活动已生成'),false);
+});
+
+test('P1 端到端：登录失效给出刷新重登指引，后台关键词部分失败在红卡与Excel中显示具体报错与活动ID',async()=>{
+  const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'https://ads.lingxing.com/amazon/adapter-test',runScripts:'outside-only',pretendToBeVisual:true});
+  try{
+    const w=dom.window;
+    const downloads=[];
+    Object.defineProperty(w,'crypto',{value:webcrypto});
+    Object.assign(w,{unsafeWindow:w,TextEncoder,Blob,indexedDB:new IDBFactory(),structuredClone,GM_registerMenuCommand:()=>{}});
+    Object.defineProperty(w.navigator,'locks',{value:{request:(_n,_o,fn)=>fn()}});
+    w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+    w.HTMLDialogElement.prototype.close=function(){this.open=false;};
+    const blobs=new Map();let blobId=0;
+    w.URL.createObjectURL=blob=>{const id=`blob:p1/${++blobId}`;blobs.set(id,blob);return id;};
+    w.URL.revokeObjectURL=()=>{};
+    w.HTMLAnchorElement.prototype.click=function(){downloads.push({download:this.getAttribute('download'),blob:blobs.get(this.getAttribute('href'))});};
+
+    const products=[{sku:'SKU-PARTIAL-KW',asin:'B000000055',profile_id:'123',sku_status:'1',afn_fulfillable_quantity:20}];
+    installMockERP(w,{products});
+    let expireLogin=false,permCalls=0;
+    const baseFetch=w.fetch;
+    w.fetch=async(url,options={})=>{
+      const path=new w.URL(String(url)).pathname;
+      if(expireLogin){
+        permCalls++;
+        return {ok:true,status:200,json:async()=>({success:false,code:0,msg:'登录失效'})};
+      }
+      const res=await baseFetch(url,options);
+      if(path.endsWith('/build/super/log/list_v2')){
+        const data=await res.json();
+        for(const log of data.data||[]){
+          if(log.create_methon==='createKeywords'){
+            log.status=4;
+            log.keywords=(log.keywords||[]).map((k,i)=>i===0?{...k,status:4,error:'Trademarks not allowed'}:k);
+          }
+        }
+        return {ok:true,status:200,json:async()=>data};
+      }
+      return res;
+    };
+
+    for(const kind of ['runtime','user']){
+      w.eval(await fs.readFile(new URL(`../../../scripts/lingxing-ads-assistant/lingxing-ads-assistant.${kind}.js`,import.meta.url),'utf8'));
+    }
+    await waitFor(()=>w.document.getElementById('lingxing-ad-preview-assistant'));
+    w.__adapterTest.session();
+    const s=w.document.getElementById('lingxing-ad-preview-assistant').shadowRoot;
+    await waitFor(()=>!s.querySelector('#backup-import').disabled);
+    s.querySelector('.dock-handle').click();
+    s.querySelector('#auto-retry').click();
+
+    const book=XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(book,XLSX.utils.aoa_to_sheet([
+      ['店铺','MSKU','ASIN','KEYWORDS','TARGET_ASIN'],
+      ['测试-CA','SKU-PARTIAL-KW','B000000055','bad brand term\nnormal term','']
+    ]),'广告导入');
+    const bytes=XLSX.write(book,{type:'buffer',bookType:'xlsx'});
+    Object.defineProperty(s.querySelector('#file'),'files',{value:[{name:'p1.xlsx',size:bytes.length,arrayBuffer:async()=>bytes}]});
+    s.querySelector('#file').dispatchEvent(new w.Event('change'));
+    await waitFor(()=>!s.querySelector('#run').disabled);
+    s.querySelector('#run').click();
+    await waitFor(()=>s.querySelector('#summary').textContent.includes('已生成 2/2活动'));
+
+    s.querySelector('#create-ads').click();
+    await waitFor(()=>s.querySelector('#confirm-create')&&!s.querySelector('#confirm-create').disabled);
+    s.querySelector('#confirm-create').click();
+    await waitFor(()=>s.querySelector('.creation-message').textContent.includes('已完成 1'));
+
+    const issueCard=s.querySelector('.creation-issue-summary');
+    assert.equal(issueCard.hidden,false);
+    assert.match(issueCard.textContent,/创建关键词失败（1\/2）/);
+    assert.match(issueCard.textContent,/Trademarks not allowed/);
+    assert.match(s.querySelector('.creation-table').textContent,/活动ID \d+/);
+
+    s.querySelector('#export-failed-xlsx').click();
+    const failWb=XLSX.read(new Uint8Array(await downloads[0].blob.arrayBuffer()),{type:'array'});
+    const failRow=XLSX.utils.sheet_to_json(failWb.Sheets['失败与待核对MSKU'])[0];
+    assert.match(failRow['失败/异常原因'],/Trademarks not allowed/);
+    assert.match(String(failRow['已生成活动ID']),/^\d+$/);
+
+    // 模拟跨天登录失效后点击「检查创建结果」，立即中断并给出刷新重登引导
+    expireLogin=true;
+    const checkResultBtn=[...s.querySelectorAll('.creation-actions button')].find(b=>b.textContent==='检查创建结果');
+    assert.equal(checkResultBtn.disabled,false);
+    checkResultBtn.click();
+    await waitFor(()=>s.querySelector('.creation-message').textContent.includes('刷新当前领星页面重新登录'));
+    assert.equal(permCalls,1);
   }finally{dom.window.close();}
 });
