@@ -4,10 +4,12 @@ X 帖子详情页的隐藏标题包含一份正文副本。五彩可能把已经
 
 ## 安装
 
-在装有 Tampermonkey（油猴）和五彩扩展的 Ego 浏览器中打开安装链接，确认安装后刷新 X 帖子详情页。[油猴一键安装 v1.0.1](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/x-wucai-highlight-fix/x-wucai-highlight-fix.user.js)
+在装有 Tampermonkey（油猴）和五彩扩展的 Ego 浏览器中打开安装链接，确认安装或更新后刷新 X 帖子详情页。[油猴一键安装 v1.0.2](https://raw.githubusercontent.com/wrangler1024/crossborder-userscripts/main/scripts/x-wucai-highlight-fix/x-wucai-highlight-fix.user.js)
 
 ## 生效范围与撤销
 
 脚本处理 `x.com` 帖子详情页中与正文重复的隐藏标题。它会保留标题供屏幕阅读器读取，改动只发生在当前网页。已有划线使用五彩原有的页面归属和保存机制。
+
+v1.0.2 兼容多段正文和外链显示。即使标题保留 `t.co` 短链、正文显示截短的目标网址，也能识别重复文本。
 
 已在 Ego 和五彩 26.11.4 上验证脚本逻辑，包括已有划线回显、新划线保存和刷新后回显。五彩修复定位后，可在油猴管理面板停用本脚本，再刷新帖子。
